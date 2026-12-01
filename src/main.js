@@ -1,9 +1,9 @@
-﻿import './style.css';
+import './style.css';
 import { convertFiles } from './convert.js';
 import { initEditor } from './editor.js';
 import { $, $$, download, toast, fmtSize, baseName } from './util.js';
 
-/* ---------- ??---------- */
+/* ---------- 탭 ---------- */
 function show(v) {
   $$('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === v));
   $('#view-convert').hidden = v !== 'convert'; $('#view-editor').hidden = v !== 'editor';
@@ -11,14 +11,14 @@ function show(v) {
 }
 $$('.tabs button').forEach(b => b.onclick = () => show(b.dataset.view));
 
-/* ---------- PPT 蹂??---------- */
+/* ---------- PPT 변환 ---------- */
 let files = [], result = null;
 const renderList = () => {
   const ul = $('#cv-list'); ul.replaceChildren();
   files.forEach((f, i) => {
     const li = document.createElement('li');
-    li.innerHTML = '<span></span><em></em><button title="?쒓굅">??/button>';
-    li.children[0].textContent = (/pdf/i.test(f.type) || /\.pdf$/i.test(f.name) ? '?뱯 ' : '?뼹 ') + f.name;
+    li.innerHTML = '<span></span><em></em><button title="제거">✕</button>';
+    li.children[0].textContent = (/pdf/i.test(f.type) || /\.pdf$/i.test(f.name) ? '📕 ' : '🖼 ') + f.name;
     li.children[1].textContent = fmtSize(f.size);
     li.children[2].onclick = () => { files.splice(i, 1); renderList(); };
     ul.appendChild(li);
@@ -45,28 +45,28 @@ $('#cv-go').onclick = async () => {
     result = await convertFiles(files, {
       langs: $('#cv-lang').value, mode: $('#cv-mode').value, erase: $('#cv-erase').checked,
       onProgress: (m, p) => { $('#cv-msg').textContent = m; $('#cv-bar').style.width = Math.round((p || 0) * 100) + '%'; },
-      preview: ({ orig, result: res, index, sim, accepted, total }) => {
+      preview: ({ orig, result: res, index, sim }) => {
         const box = document.createElement('figure'); box.className = 'cmp';
         const mk = (c, cap) => { const t = document.createElement('canvas'); t.width = 360; t.height = Math.round(360 * c.height / c.width); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); const f = document.createElement('figure'); f.append(t, Object.assign(document.createElement('figcaption'), { textContent: cap })); return f; };
-        box.append(mk(orig, `?먮낯 ${index + 1}履?), mk(res, `蹂??寃곌낵 誘몃━蹂닿린 (?쇱튂??${(sim.all * 100).toFixed(1)}%, 湲???곸뿭 ${(sim.text * 100).toFixed(0)}%)`));
+        box.append(mk(orig, `원본 ${index + 1}쪽`), mk(res, `변환 결과 미리보기 (일치도 ${(sim.all * 100).toFixed(1)}%, 글자 영역 ${(sim.text * 100).toFixed(0)}%)`));
         $('#cv-prev').appendChild(box);
       },
     });
     const q = result.quality.map(x => `${(x.all * 100).toFixed(1)}%`).join(', ');
-    $('#cv-stats').textContent = `${result.pages}???щ씪?대뱶 쨌 ?띿뒪???곸옄 ${result.lines}媛?쨌 ?먮낯 ?鍮??쇱튂??${q} 쨌 ${((performance.now() - t0) / 1000).toFixed(1)}珥?;
+    $('#cv-stats').textContent = `${result.pages}장 슬라이드 · 텍스트 상자 ${result.lines}개 · 원본 대비 일치도 ${q} · ${((performance.now() - t0) / 1000).toFixed(1)}초`;
     const tb = $('#cv-fonts'); tb.replaceChildren();
-    result.fonts.sort((a, b) => b.v - a.v).forEach(f => { const tr = tb.insertRow(); tr.insertCell().textContent = f.k; tr.insertCell().textContent = f.v + '以?; });
+    result.fonts.sort((a, b) => b.v - a.v).forEach(f => { const tr = tb.insertRow(); tr.insertCell().textContent = f.k; tr.insertCell().textContent = f.v + '줄'; });
     $('#cv-prog').hidden = true; $('#cv-result').hidden = false;
-    if (!result.lines) toast('?몄떇??湲?먭? ?놁뒿?덈떎. OCR ?몄뼱瑜??뺤씤?섏꽭??');
+    if (!result.lines) toast('인식된 글자가 없습니다. OCR 언어를 확인하세요.');
   } catch (err) {
-    console.error(err); $('#cv-msg').textContent = '?ㅻ쪟: ' + (err.message || err); toast('蹂???ㅽ뙣: ' + (err.message || err), 6000);
+    console.error(err); $('#cv-msg').textContent = '오류: ' + (err.message || err); toast('변환 실패: ' + (err.message || err), 6000);
   }
   btn.disabled = !files.length;
 };
 $('#cv-dl').onclick = () => { if (result) download(result.blob, (files.length === 1 ? baseName(files[0].name) : 'converted') + '.pptx'); };
 
-/* ---------- PDF ?몄쭛湲?---------- */
-initEditor({ onToPpt: f => { files = [f]; renderList(); show('convert'); toast('?몄쭛??PDF瑜?蹂??紐⑸줉???ｌ뿀?듬땲?? [PPT濡?蹂?????꾨Ⅴ?몄슂', 5000); } });
+/* ---------- PDF 편집기 ---------- */
+initEditor({ onToPpt: f => { files = [f]; renderList(); show('convert'); toast('편집한 PDF를 변환 목록에 넣었습니다. [PPT로 변환]을 누르세요', 5000); } });
 $('#ed-open-btn').onclick = () => $('#ed-open').click();
 show(location.hash === '#editor' ? 'editor' : 'convert');
 window.__app = { addFiles };
