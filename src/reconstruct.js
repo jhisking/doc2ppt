@@ -6,6 +6,7 @@
 import { pdfjsLib } from './pdfjs.js';
 import { parseOps, inter } from './pdfobjects.js';
 import { rasterToLines } from './raster.js';
+import { aborted } from './ocrlayout.js';
 import { defaultDBs, matchLine } from './glyphmatch.js';
 import { segPoints, bboxOf } from './pdfobjects.js';
 
@@ -251,11 +252,12 @@ export async function reconstructPage(page, opt) {
     log('글자 모양 비교 중', 0.3);
     const dbs = defaultDBs();
     for (const sg of segs) {
+      aborted(opt.signal);
       if (!sg.pieces.length || sg.pieces.length > 200) continue;
       const m = matchLine(bctx, sg.pieces, dbs, sg.h);
       if (m) { sg.cands = [m.text]; sg.trusted = m.dist < 0.3; sg.tdist = m.dist; }
     }
-    ocrStat = await rasterToLines(bw, opt.langs, (m, p) => log(m, p), { noGrid: true, segments: segs });
+    ocrStat = await rasterToLines(bw, opt.langs, (m, p) => log(m, p), { noGrid: true, segments: segs, signal: opt.signal });
     const accepted = ocrStat.lines;
     // 글자 색: 컬러 레이어에서 잉크 픽셀 평균
     for (const l of accepted) {
@@ -290,6 +292,7 @@ export async function reconstructPage(page, opt) {
   const groups = [...imgs.map(r => [r]), ...cluster(others.filter(r => !big(r)), 2.5), ...others.filter(big).map(r => [r])];
   let k = 0;
   for (const grp of groups) {
+    aborted(opt.signal);
     const ops = grp.flatMap(r => r.ops), bb0 = unionBox(grp.map(r => r.bb));
     const bb = inter(bb0, { x: 0, y: 0, w: W, h: H });
     if (bb.w < 0.5 || bb.h < 0.5) continue;

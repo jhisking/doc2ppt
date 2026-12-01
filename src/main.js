@@ -1,5 +1,6 @@
 import './style.css';
 import { convertFiles } from './convert.js';
+import { cancelOcr } from './ocrlayout.js';
 import { initEditor } from './editor.js';
 import { $, $$, download, toast, fmtSize, baseName } from './util.js';
 
@@ -37,12 +38,16 @@ const dz = $('#cv-drop');
 ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('over'); }));
 dz.addEventListener('drop', e => addFiles(e.dataTransfer.files));
 
+let stopCtl = null;
+$('#cv-stop').onclick = () => { if (!stopCtl) return; stopCtl.abort(); cancelOcr(); $('#cv-msg').textContent = '중단하는 중…'; };
 $('#cv-go').onclick = async () => {
   const btn = $('#cv-go'); btn.disabled = true; $('#cv-result').hidden = true; $('#cv-prog').hidden = false;
   $('#cv-prev').replaceChildren();
   const t0 = performance.now();
+  const ctl = new AbortController(); stopCtl = ctl;
   try {
     result = await convertFiles(files, {
+      signal: ctl.signal,
       langs: $('#cv-lang').value, mode: $('#cv-mode').value, erase: $('#cv-erase').checked, range: $('#cv-range').value,
       onProgress: (m, p) => { $('#cv-msg').textContent = m; $('#cv-bar').style.width = Math.round((p || 0) * 100) + '%'; },
       preview: ({ orig, result: res, index, sim, stats }) => {
@@ -59,8 +64,10 @@ $('#cv-go').onclick = async () => {
     $('#cv-prog').hidden = true; $('#cv-result').hidden = false;
     if (!result.lines) toast('인식된 글자가 없습니다. OCR 언어를 확인하세요.');
   } catch (err) {
-    console.error(err); $('#cv-msg').textContent = '오류: ' + (err.message || err); toast('변환 실패: ' + (err.message || err), 6000);
+    if (err?.name === 'AbortError' || ctl.signal.aborted) { $('#cv-prog').hidden = true; toast('변환을 중단했습니다. 설정을 바꿔 다시 시도하세요.', 4000); }
+    else { console.error(err); $('#cv-msg').textContent = '오류: ' + (err.message || err); toast('변환 실패: ' + (err.message || err), 6000); }
   }
+  stopCtl = null;
   btn.disabled = !files.length;
 };
 $('#cv-dl').onclick = () => { if (result) download(result.blob, (files.length === 1 ? baseName(files[0].name) : 'converted') + '.pptx'); };

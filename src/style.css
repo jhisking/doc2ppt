@@ -57,12 +57,12 @@ select, input[type=number], input[type=search] { font: inherit; padding: 7px 8px
 .pg canvas.base { position: absolute; inset: 0; width: 100%; height: 100%; }
 .pg .pn { position: absolute; left: 100%; top: 4px; margin-left: 6px; color: #fff; font-size: 12px; opacity: .8; }
 .layer { position: absolute; inset: 0; touch-action: pan-x pan-y pinch-zoom; }
-#ed-pages:not([data-tool=select]) .layer { touch-action: none; cursor: crosshair; }
-#ed-pages[data-tool=text] .layer { cursor: text; } #ed-pages[data-tool=select] .layer { cursor: default; }
+#ed-pages:not([data-mode=select]) .layer { touch-action: none; cursor: crosshair; }
+#ed-pages[data-mode=text] .layer { cursor: text; } #ed-pages[data-mode=select] .layer { cursor: default; }
 .layer svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
-.layer svg [data-id] { pointer-events: all; touch-action: none; } #ed-pages:not([data-tool=select]) .layer svg [data-id] { pointer-events: none; }
+.layer svg [data-id] { pointer-events: all; touch-action: none; } #ed-pages:not([data-mode=select]) .layer svg [data-id] { pointer-events: none; }
 .txts .txt { position: absolute; margin: 0; padding: 0; outline: 0; touch-action: none; cursor: move; color: #000; transform-origin: 0 0; }
-#ed-pages:not([data-tool=select]) .txt { pointer-events: none; }
+#ed-pages:not([data-mode=select]) .txt { pointer-events: none; }
 .txt.editing { cursor: text; outline: 1px dashed var(--pri); background: #fff8; }
 .selbox { position: absolute; border: 1.5px solid #2b8cff; pointer-events: none; }
 .handle { position: absolute; right: -8px; bottom: -8px; width: 16px; height: 16px; background: #2b8cff; border: 2px solid #fff; border-radius: 50%; pointer-events: all; cursor: nwse-resize; touch-action: none; }
@@ -78,8 +78,13 @@ dialog::backdrop { background: #0008; }
   .side-btn { display: inline-flex; }
   .side { position: absolute; z-index: 20; left: 0; top: 0; bottom: 0; transform: translateX(-102%); transition: .2s; box-shadow: 4px 0 18px #0005; }
   #ed-app.side-open .side { transform: none; }
-  .ed-bar { flex-wrap: nowrap; overflow-x: auto; gap: 10px; -webkit-overflow-scrolling: touch; }
-  .ed-bar .grp { flex-wrap: nowrap; flex: none; }
+  .ed-bar { flex-wrap: wrap; gap: 4px 6px; padding: 4px 6px; }
+  .ed-bar .grp { gap: 3px; }
+  .ed-bar .btn { padding: 6px 8px; min-width: 36px; justify-content: center; }
+  .ed-bar .lb { display: none; }
+  .ed-bar .props input[type=number] { width: 52px; }
+  #ed-find { width: 90px; }
+  .btn.sm { padding: 5px 7px; }
   #view-convert { padding: 10px; }
   #ed-drop { padding: 8px; }
   .pg .pn { display: none; }
@@ -87,3 +92,13 @@ dialog::backdrop { background: #0008; }
 .cmp { display: flex; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; width: 100%; }
 .cmp figure { margin: 0; flex: 1 1 280px; min-width: 0; } .cmp canvas { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; }
 .cmp figcaption { font-size: 12px; color: var(--mut); margin-top: 2px; }
+.layer .hover { position: absolute; border: 1.5px solid #2b8cff; background: #2b8cff22; border-radius: 2px; pointer-events: none; }
+.btn.stop { background: #dc2626; border-color: #dc2626; color: #fff; } .btn.stop:hover { background: #b91c1c; }
+.progrow { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+
+.more-btn { display: none; }
+@media (max-width: 760px) {
+  .more-btn { display: inline-flex; }
+  .ed-bar.collapsed .grp:not(:first-child):not(.tools) { display: none; }
+  .ed-bar.collapsed #ed-toppt { display: none; }
+}

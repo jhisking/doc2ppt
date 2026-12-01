@@ -5,10 +5,20 @@ let worker = null, workerLangs = '';
 export const BEST = { langPath: 'https://cdn.jsdelivr.net/gh/tesseract-ocr/tessdata_best@4.1.0', gzip: false, cachePath: 'tessdata-best' };
 let useBest = false;
 export const setBest = v => { useBest = v; };
-async function getWorker(langs, onProgress) {
+/** 진행 중인 OCR 작업을 즉시 중단(워커 종료) */
+export function cancelOcr() { if (worker) { const w = worker; worker = null; w.terminate().catch(() => {}); } }
+/** 진행 중인 약속(Promise)을 중단 신호와 경쟁시킨다 → 워커를 종료해도 영원히 대기하지 않음 */
+export const raceAbort = (p, signal) => !signal ? p : new Promise((res, rej) => {
+  const err = () => new DOMException('변환이 중단되었습니다', 'AbortError');
+  if (signal.aborted) return rej(err());
+  const on = () => rej(err()); signal.addEventListener('abort', on, { once: true });
+  p.then(v => { signal.removeEventListener('abort', on); res(v); }, e => { signal.removeEventListener('abort', on); rej(e); });
+});
+export const aborted = s => { if (s?.aborted) throw new DOMException('변환이 중단되었습니다', 'AbortError'); };
+async function getWorker(langs, onProgress, signal) {
   if (!worker || workerLangs !== langs + useBest) {
     if (worker) await worker.terminate();
-    worker = await createWorker(langs.split('+'), useBest ? 3 : 1, { ...(useBest ? BEST : {}), logger: m => onProgress?.(m.status, m.progress ?? 0) });
+    worker = await raceAbort(createWorker(langs.split('+'), useBest ? 3 : 1, { ...(useBest ? BEST : {}), logger: m => onProgress?.(m.status, m.progress ?? 0) }), signal);
     workerLangs = langs + useBest;
   }
   return worker;
@@ -34,11 +44,11 @@ export function preprocess(src, scale) {
 }
 
 /** @returns {Promise<Array<{text,x,y,w,h,conf}>>} 원본 캔버스 좌표계의 단어 목록 */
-export async function ocrWords(src, langs, { scale = 3, psm = '3', onProgress } = {}) {
-  const w = await getWorker(langs, onProgress);
-  await w.setParameters({ tessedit_pageseg_mode: String(psm), preserve_interword_spaces: '1', user_defined_dpi: '300' });
+export async function ocrWords(src, langs, { scale = 3, psm = '3', onProgress, signal } = {}) {
+  const w = await getWorker(langs, onProgress, signal);
+  await raceAbort(w.setParameters({ tessedit_pageseg_mode: String(psm), preserve_interword_spaces: '1', user_defined_dpi: '300' }), signal);
   const img = preprocess(src, scale);
-  const { data } = await w.recognize(img, {}, { blocks: true });
+  const { data } = await raceAbort(w.recognize(img, {}, { blocks: true }), signal);
   const words = [];
   const walk = (o) => {
     for (const b of o.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) for (const wd of l.words || []) {
@@ -85,11 +95,12 @@ export function groupSegments(words, isGrid = null) {
 }
 
 /** 세그먼트 한 줄만 잘라 확대 후 단일 행 모드(PSM 7)로 재인식 → 후보 텍스트 */
-export async function ocrCrops(src, boxes, langs, { scale = 4, scaleMul = 1, onProgress } = {}) {
-  const w = await getWorker(langs);
-  await w.setParameters({ tessedit_pageseg_mode: '7', preserve_interword_spaces: '1', user_defined_dpi: '300' });
+export async function ocrCrops(src, boxes, langs, { scale = 4, scaleMul = 1, onProgress, signal } = {}) {
+  const w = await getWorker(langs, undefined, signal);
+  await raceAbort(w.setParameters({ tessedit_pageseg_mode: '7', preserve_interword_spaces: '1', user_defined_dpi: '300' }), signal);
   const out = [];
   for (let i = 0; i < boxes.length; i++) {
+    aborted(signal);
     const b = boxes[i], pad = Math.max(3, Math.round(b.h * 0.35));
     const x = Math.max(0, Math.floor(b.x - pad)), y = Math.max(0, Math.floor(b.y - pad));
     const cw = Math.min(src.width - x, Math.ceil(b.w + pad * 2)), ch = Math.min(src.height - y, Math.ceil(b.h + pad * 2));
@@ -97,7 +108,7 @@ export async function ocrCrops(src, boxes, langs, { scale = 4, scaleMul = 1, onP
     crop.getContext('2d').drawImage(src, x, y, cw, ch, 0, 0, cw, ch);
     const s = Math.max(2, Math.min(10, Math.round(64 / Math.max(8, b.h) * scaleMul)));
     let text = '';
-    try { const { data } = await w.recognize(preprocess(crop, s), {}); text = (data.text || '').replace(/\s+/g, ' ').trim(); } catch { /* skip */ }
+    try { const { data } = await raceAbort(w.recognize(preprocess(crop, s), {}), signal); text = (data.text || '').replace(/\s+/g, ' ').trim(); } catch (e) { aborted(signal); /* 그 외 오류는 건너뜀 */ }
     out.push(text);
     if (i % 8 === 0) onProgress?.(i / boxes.length);
   }

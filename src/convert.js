@@ -7,6 +7,7 @@ import { analyzeBox, eraseInk } from './color.js';
 import { rasterToLines, eraseAccepted } from './raster.js';
 import { composite, similarity, composeItems } from './compose.js';
 import { reconstructPage } from './reconstruct.js';
+import { aborted } from './ocrlayout.js';
 
 export { analyzeBox };
 const MAX_SIDE = 2800;
@@ -104,7 +105,7 @@ export async function convertFiles(files, opt) {
   const pages = [];
   const log = opt.onProgress || (() => {});
   const doRaster = async (canvas, tag) => {
-    const r = await rasterToLines(canvas, opt.langs, (m, p) => log(`${tag} - ${m}`, p));
+    const r = await rasterToLines(canvas, opt.langs, (m, p) => log(`${tag} - ${m}`, p), { signal: opt.signal });
     return r;
   };
   let fi = 0;
@@ -115,6 +116,7 @@ export async function convertFiles(files, opt) {
       const doc = await openPdf(new Uint8Array(await file.arrayBuffer()));
       const wanted = parseRange(opt.range, doc.numPages);
       for (const p of wanted) {
+        aborted(opt.signal);
         log(`${tag} - PDF ${p}/${doc.numPages}쪽 분석`, 0);
         const page = await doc.getPage(p);
         const base = page.getViewport({ scale: 1 });
@@ -128,9 +130,9 @@ export async function convertFiles(files, opt) {
         let recon = null;
         if (opt.mode !== 'flat') {
           try {
-            recon = await reconstructPage(page, { textLines: hasText ? pl : null, langs: opt.langs, log: (m, pr) => log(`${tag} - ${p}쪽 ${m}`, pr) });
+            recon = await reconstructPage(page, { textLines: hasText ? pl : null, langs: opt.langs, signal: opt.signal, log: (m, pr) => log(`${tag} - ${p}쪽 ${m}`, pr) });
             if (hasText) for (const l of pl) recon.items.push({ type: 'text', z: 1e9, line: pdfLineModel(l, ctx, canvas.width, canvas.height), S: scale });
-          } catch (e) { console.warn('객체 분해 실패, 이미지 방식으로 대체', e); recon = null; }
+          } catch (e) { if (e?.name === 'AbortError') throw e; console.warn('객체 분해 실패, 이미지 방식으로 대체', e); recon = null; }
         }
         if (recon) { pages.push({ recon, scale, canvas, orig, widthIn: base.width / 72, heightIn: base.height / 72, lines: recon.items.filter(i => i.type === 'text').map(i => i.line), source: '객체 분해', pxPerIn: scale * 72 }); page.cleanup(); continue; }
         let lines = [], grid = null, stat = null;
@@ -154,6 +156,7 @@ export async function convertFiles(files, opt) {
   const fontReport = new Map();
   const quality = [];
   for (let i = 0; i < pages.length; i++) {
+    aborted(opt.signal);
     const pg = pages[i];
     log(`${i + 1}/${pages.length}쪽 품질 점검`, i / pages.length);
     if (pg.recon) {

@@ -61,7 +61,7 @@
   </div>
 
   <div class="card" id="cv-prog" hidden>
-    <div id="cv-msg">준비 중…</div>
+    <div class="progrow"><div id="cv-msg">준비 중…</div><button class="btn stop sm" id="cv-stop">■ 중단</button></div>
     <div class="bar"><i id="cv-bar"></i></div>
   </div>
 
@@ -80,28 +80,29 @@
   <div id="ed-app">
     <div class="ed-bar">
       <div class="grp">
-        <button class="btn" id="ed-open-btn">📂 열기</button>
+        <button class="btn" id="ed-open-btn">📂<span class="lb"> 열기</span></button>
         <input id="ed-open" type="file" accept="application/pdf,.pdf" hidden>
-        <button class="btn primary" id="ed-save">💾 저장</button>
+        <button class="btn primary" id="ed-save">💾<span class="lb"> 저장</span></button>
         <button class="btn" id="ed-undo" title="실행 취소 (Ctrl+Z)">↶</button>
         <button class="btn" id="ed-redo" title="다시 실행 (Ctrl+Y)">↷</button>
-        <button class="btn" id="ed-toppt">📊 PPT로 변환</button>
+        <button class="btn more-btn" id="ed-more" title="옵션 보기/숨기기">⋯</button>
+        <button class="btn" id="ed-toppt">📊<span class="lb"> PPT로 변환</span></button>
       </div>
       <div class="grp tools">
-        <button class="btn on" data-tool="select" title="선택/이동">🖱 선택</button>
-        <button class="btn" data-tool="edittext" title="기존 글자 클릭해서 수정">✎ 글자수정</button>
-        <button class="btn" data-tool="text" title="텍스트 추가">T 텍스트</button>
-        <button class="btn" data-tool="highlight">🖍 형광펜</button>
-        <button class="btn" data-tool="draw">✍ 펜</button>
+        <button class="btn on" data-tool="select" title="선택/이동">🖱<span class="lb"> 선택</span></button>
+        <button class="btn" data-tool="edittext" title="기존 글자 클릭해서 수정">✎<span class="lb"> 글자수정</span></button>
+        <button class="btn" data-tool="text" title="텍스트 추가">T<span class="lb"> 텍스트</span></button>
+        <button class="btn" data-tool="highlight">🖍<span class="lb"> 형광펜</span></button>
+        <button class="btn" data-tool="draw">✍<span class="lb"> 펜</span></button>
         <button class="btn" data-tool="rect">▭</button>
         <button class="btn" data-tool="ellipse">◯</button>
         <button class="btn" data-tool="line">／</button>
         <button class="btn" data-tool="arrow">➜</button>
-        <button class="btn" data-tool="whiteout" title="흰색 박스로 가리기">⬜ 지우개</button>
-        <button class="btn" data-tool="redact" title="내용을 영구 삭제(검정)">⬛ 교정</button>
-        <button class="btn" data-tool="image">🖼 이미지</button>
+        <button class="btn" data-tool="whiteout" title="흰색 박스로 가리기">⬜<span class="lb"> 지우개</span></button>
+        <button class="btn" data-tool="redact" title="내용을 영구 삭제(검정)">⬛<span class="lb"> 교정</span></button>
+        <button class="btn" data-tool="image">🖼<span class="lb"> 이미지</span></button>
         <input id="ed-img" type="file" accept="image/*" hidden>
-        <button class="btn" data-tool="sign">✒ 서명</button>
+        <button class="btn" data-tool="sign">✒<span class="lb"> 서명</span></button>
       </div>
       <div class="grp props">
         <input type="color" id="p-color" value="#e11d48" title="색상">
@@ -109,7 +110,8 @@
         <select id="p-font" title="글꼴"><option value="sans">고딕(Sans)</option><option value="serif">명조(Serif)</option><option value="mono">고정폭</option></select>
         <button class="btn sm" id="p-bold" title="굵게"><b>B</b></button>
         <button class="btn sm" id="p-italic" title="기울임"><i>I</i></button>
-        <button class="btn sm" id="p-fill" title="도형 채우기">▣</button>
+        <input type="color" id="p-fillc" value="#ffe14d" title="채우기 색 (사각형·원·형광펜·지우개)">
+        <button class="btn sm" id="p-fill" title="도형 채우기 켜기/끄기">▣ 채움</button>
         <button class="btn sm" id="ed-del" title="삭제 (Del)">🗑</button>
       </div>
       <div class="grp">
@@ -140,7 +142,7 @@
         <div id="ed-drop">
           <div id="ed-empty" class="empty">
             <div class="big">PDF 파일을 끌어다 놓거나 아래 버튼으로 여세요</div>
-            <button class="btn primary" id="ed-empty-open">📂 PDF 열기</button>
+            <button class="btn primary" id="ed-empty-open">📂<span class="lb"> PDF 열기</span></button>
             <ul class="feat"><li>기존 글자 클릭 수정 · 텍스트/도형/형광펜/펜 · 이미지·서명 삽입</li><li>페이지 회전·순서변경·삭제·복제·추출·분할·병합</li><li>교정(영구 삭제)·찾기·확대/축소 · 한글 지원</li></ul>
           </div>
           <div id="ed-pages"></div>

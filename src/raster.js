@@ -4,7 +4,7 @@
 //  3) 세그먼트마다 후보 텍스트(여러 OCR 결과)×글꼴×굵기를 직접 그려 원본과 비교 → 가장 일치하는 조합 선택
 //  4) 일치도가 낮으면 변환하지 않고 원본 픽셀로 남김 (쓰레기 글자 방지)
 //  5) 채택된 글자 픽셀만 배경에서 지움 (표 선은 보존)
-import { ocrWords, groupSegments, ocrCrops } from './ocrlayout.js';
+import { ocrWords, groupSegments, ocrCrops, aborted } from './ocrlayout.js';
 import { analyzeBox, eraseInk, detectGrid } from './color.js';
 import { fitText } from './fontmatch.js';
 
@@ -23,7 +23,7 @@ function variants(t) {
 export const ACCEPT = 0.28;
 export const ACCEPT_CLEAN = 0.27; // 이 점수 미만이면 원본 픽셀 유지
 
-export async function rasterToLines(canvas, langs, log = () => {}, { noGrid = false, segments = null } = {}) {
+export async function rasterToLines(canvas, langs, log = () => {}, { noGrid = false, segments = null, signal = null } = {}) {
   const W = canvas.width, H = canvas.height, ctx = canvas.getContext('2d', { willReadFrequently: true });
   const grid = noGrid ? new Uint8Array(W * H) : detectGrid(ctx, W, H);
   const isGrid = (x, y) => x >= 0 && y >= 0 && x < W && y < H && grid[y * W + x] === 1;
@@ -36,8 +36,9 @@ export async function rasterToLines(canvas, langs, log = () => {}, { noGrid = fa
     const cfgs = [{ scale, psm: '3' }, { scale, psm: '6' }, { scale, psm: '11' }];
     const runs = [];
     for (let i = 0; i < cfgs.length; i++) {
+      aborted(signal);
       log(`글자 인식 ${i + 1}/${cfgs.length} (확대 ${scale}배, 모드 ${cfgs[i].psm})`, i / cfgs.length);
-      runs.push(groupSegments(await ocrWords(canvas, langs, cfgs[i]), isGrid));
+      runs.push(groupSegments(await ocrWords(canvas, langs, { ...cfgs[i], signal }), isGrid));
     }
     // 기본 세그먼트 = 가장 많이 찾은 실행 + 다른 실행에서만 보이는 영역
     runs.sort((a, b) => b.length - a.length);
@@ -70,7 +71,8 @@ export async function rasterToLines(canvas, langs, log = () => {}, { noGrid = fa
     const weak = fits.filter(f => !f.fit || (f.fit.score < thr && !(f.seg.trusted && f.fit.score >= 0.4)));
     if (!weak.length) continue;
     log(`${label} (${weak.length}곳)`, 0.6);
-    const texts = await ocrCrops(canvas, weak.map(f => f.seg), langs, { scaleMul: mul });
+    aborted(signal);
+    const texts = await ocrCrops(canvas, weak.map(f => f.seg), langs, { scaleMul: mul, signal });
     weak.forEach((f, i) => { addCands(f.seg, [texts[i]]); refit(f); });
   }
   const live = fits.filter(f => f.fit);

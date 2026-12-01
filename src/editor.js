@@ -25,7 +25,7 @@ async function nanumBytes(bold) {
 const S = {
   name: 'document.pdf', bytes: null, doc: null, pages: [], images: {}, els: [], lines: {},
   zoom: 1.1, tool: 'select', sel: null, cur: 0, hist: [], hi: -1, uid: 1, editing: null, dirty: false,
-  style: { color: '#e11d48', size: 18, sw: 2, font: 'sans', bold: false, italic: false },
+  style: { color: '#e11d48', size: 18, sw: 2, font: 'sans', bold: false, italic: false, fill: null, fillc: '#ffe14d', hl: '#ffe14d' },
 };
 const T = { highlight: '#ffe14d' };
 const RECTLIKE = ['rect', 'ellipse', 'highlight', 'whiteout', 'redact', 'image'];
@@ -96,17 +96,24 @@ function updateUi() {
   $('#ed-zoomv').textContent = Math.round(S.zoom * 100) + '%';
   $('#ed-pageinfo').textContent = S.bytes ? `${S.cur + 1} / ${S.pages.length}` : '';
   $$('[data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === S.tool));
-  $('#ed-pages').dataset.tool = S.tool;
+  $('#ed-pages').dataset.mode = S.tool;
   const o = selObj();
   $('#ed-del').disabled = !o;
+  // 모바일: 선택/도구 사용 중이 아니면 속성·확대 줄을 접어 화면을 넓게 사용
+  if (matchMedia('(max-width: 760px)').matches && !S.userMore) $('.ed-bar').classList.toggle('collapsed', !(o || S.editing || ['text', 'rect', 'ellipse', 'line', 'arrow', 'highlight', 'draw'].includes(S.tool)));
   $$('#thumbs .th').forEach((t, i) => t.classList.toggle('cur', i === S.cur));
-  const s = o || S.style;
   if (o) {
-    $('#p-color').value = toHex(o.color || o.stroke || S.style.color);
+    $('#p-color').value = toHex(o.type === 'text' ? o.color : (o.stroke || o.color || S.style.color));
     if (o.type === 'text') $('#p-size').value = o.size;
     else if (o.sw) $('#p-size').value = o.sw;
+    $('#p-fillc').value = toHex(o.fill || ((o.type === 'whiteout' || o.type === 'highlight') ? o.color : S.style.fillc));
+    if (o.type === 'text') { $('#p-font').value = o.font || 'sans'; }
+    $('#p-bold').classList.toggle('on', !!(o.type === 'text' ? o.bold : S.style.bold));
+    $('#p-italic').classList.toggle('on', !!(o.type === 'text' ? o.italic : S.style.italic));
+    $('#p-fill').classList.toggle('on', !!o.fill);
+  } else {
+    $('#p-fill').classList.toggle('on', !!S.style.fill);
   }
-  void s;
 }
 const toHex = c => (/^#[0-9a-f]{6}$/i.test(c) ? c : '#000000');
 
@@ -223,9 +230,9 @@ function ptOf(e, el) { const r = el.layer.getBoundingClientRect(); return [(e.cl
 function newObj(type, x, y) {
   const st = S.style, id = S.uid++;
   switch (type) {
-    case 'rect': case 'ellipse': return { id, type, x, y, w: 0, h: 0, stroke: st.color, sw: st.sw, fill: null };
+    case 'rect': case 'ellipse': return { id, type, x, y, w: 0, h: 0, stroke: st.color, sw: st.sw, fill: st.fill ? st.fillc : null };
     case 'line': case 'arrow': return { id, type, x1: x, y1: y, x2: x, y2: y, stroke: st.color, sw: st.sw };
-    case 'highlight': return { id, type, x, y, w: 0, h: 0, color: T.highlight };
+    case 'highlight': return { id, type, x, y, w: 0, h: 0, color: st.hl };
     case 'whiteout': return { id, type, x, y, w: 0, h: 0, color: '#ffffff' };
     case 'redact': return { id, type, x, y, w: 0, h: 0 };
     case 'draw': return { id, type, pts: [[x, y]], stroke: st.color, sw: st.sw };
@@ -248,8 +255,10 @@ function bindLayer(pi, el) {
       const o = id && find(pi, id);
       const prev = S.sel; S.sel = o ? { pi, id } : null;
       if (prev && prev.pi !== pi) drawLayer(prev.pi);
-      if (o) { st = { mode: 'move', o, x, y, moved: false }; L.setPointerCapture(e.pointerId); }
-      drawLayer(pi); updateUi(); return;
+      if (o) { st = { mode: 'move', o, x, y, moved: false, wasSel: !!prev && prev.pi === pi && prev.id === id }; L.setPointerCapture(e.pointerId); }
+      drawLayer(pi); updateUi();
+      if (!o) hoverClear();
+      return;
     }
     if (S.tool === 'text') {
       const o = { id: S.uid++, type: 'text', x, y: y - S.style.size * 0.6, text: '텍스트', ...pick(S.style, ['color', 'size', 'font', 'bold', 'italic']) };
@@ -278,8 +287,11 @@ function bindLayer(pi, el) {
     }
     redraw(pi);
   });
-  const end = () => {
+  const end = e => {
     if (!st) return; const o = st.o;
+    try { L.releasePointerCapture(e.pointerId); } catch { /* 이미 해제됨 */ }
+    // 이미 선택된 텍스트를 움직임 없이 다시 누르면(탭) 바로 편집 모드로 → 터치 기기에서도 수정 가능
+    if (st.mode === 'move' && !st.moved && st.wasSel && o.type === 'text' && e.type === 'pointerup') { st = null; S.editing = o.id; drawLayer(pi); updateUi(); return; }
     if (st.mode === 'create') {
       const b = bbox(o), tiny = o.type !== 'draw' ? (b.w < 3 && b.h < 3) : o.pts.length < 2;
       if (tiny) S.pages[pi].ann = S.pages[pi].ann.filter(x => x !== o);
@@ -288,11 +300,30 @@ function bindLayer(pi, el) {
     st = null; drawLayer(pi); updateUi();
   };
   L.addEventListener('pointerup', end); L.addEventListener('pointercancel', end);
-  L.addEventListener('dblclick', e => {
-    const id = +(e.target.closest('.txt')?.dataset.id || 0); if (!id) return;
-    S.sel = { pi, id }; S.editing = id; drawLayer(pi);
+  // 더블클릭: 포인터 캡처 때문에 e.target이 레이어가 되므로 좌표로 텍스트를 찾는다. 추가한 텍스트 → 편집, 원본 PDF 글자 → 수정 모드
+  L.addEventListener('dblclick', async e => {
+    const [x, y] = ptOf(e, el);
+    const o = [...S.pages[pi].ann].reverse().find(a => a.type === 'text' && hitText(a, x, y));
+    if (o) { S.sel = { pi, id: o.id }; S.editing = o.id; drawLayer(pi); updateUi(); return; }
+    if (S.tool === 'select') await editExistingText(pi, x, y, el, true);
   });
+  // 글자수정 도구: 마우스를 올리면 수정 가능한 PDF 글자 줄을 표시
+  let hoverBusy = false;
+  L.addEventListener('pointermove', async e => {
+    if (S.tool !== 'edittext' || st || hoverBusy || e.pointerType === 'touch') return;
+    hoverBusy = true;
+    try { const [x, y] = ptOf(e, el), ln = await findLine(pi, x, y); showHover(el, ln); } finally { hoverBusy = false; }
+  });
+  L.addEventListener('pointerleave', () => showHover(el, null));
 }
+const hitText = (o, x, y) => { const b = bbox(o); return x >= b.x - 3 && x <= b.x + b.w + 3 && y >= b.y - 3 && y <= b.y + b.h + 3; };
+function showHover(el, ln) {
+  let h = el.layer.querySelector('.hover');
+  if (!ln) { h?.remove(); return; }
+  if (!h) { h = document.createElement('div'); h.className = 'hover'; el.layer.appendChild(h); }
+  const z = S.zoom; Object.assign(h.style, { left: (ln.x - 2) * z + 'px', top: (ln.y - 1) * z + 'px', width: (ln.w + 4) * z + 'px', height: (ln.h + 2) * z + 'px' });
+}
+const hoverClear = () => S.els.forEach(e => e.layer.querySelector('.hover')?.remove());
 const pick = (o, ks) => Object.fromEntries(ks.map(k => [k, o[k]]));
 
 async function pageLines(pi) {
@@ -300,9 +331,15 @@ async function pageLines(pi) {
   return S.lines[pi];
 }
 /** 기존 PDF 글자를 클릭 → 흰 박스로 덮고 같은 위치에 편집 가능한 텍스트 생성 */
-async function editExistingText(pi, x, y, el) {
-  const ln = (await pageLines(pi)).find(l => x >= l.x - 3 && x <= l.x + l.w + 3 && y >= l.y - 2 && y <= l.y + l.h + 2);
-  if (!ln) { toast('이 위치에 편집할 수 있는 글자가 없습니다. (스캔 PDF는 [OCR] 변환 후 편집하거나 흰색 박스 + 텍스트를 사용하세요)'); return; }
+async function findLine(pi, x, y) {
+  const lines = await pageLines(pi), ann = S.pages[pi].ann;
+  // 이미 흰 박스로 덮어 수정한 줄은 제외
+  return lines.find(l => x >= l.x - 3 && x <= l.x + l.w + 3 && y >= l.y - 2 && y <= l.y + l.h + 2 &&
+    !ann.some(a => a.type === 'whiteout' && a.srcLine === l.text + '@' + (l.x | 0) + ',' + (l.y | 0)));
+}
+async function editExistingText(pi, x, y, el, silent = false) {
+  const ln = await findLine(pi, x, y);
+  if (!ln) { if (!silent) toast('이 위치에는 수정할 수 있는 PDF 글자가 없습니다. 스캔·이미지 PDF는 [📊 PPT로 변환]의 OCR을 쓰거나, [⬜ 지우개]로 가린 뒤 [T 텍스트]로 새로 쓰세요.', 5000); return; }
   let bg = 'FFFFFF', fg = '000000';
   const c = el.canvas;
   if (c.width > 10) {
@@ -312,7 +349,7 @@ async function editExistingText(pi, x, y, el) {
   }
   const m = matchFont(ln.fontName, ln.text, { kind: ln.cssKind });
   const px = 1.5, ann = S.pages[pi].ann;
-  ann.push({ id: S.uid++, type: 'whiteout', x: ln.x - px, y: ln.y - px, w: ln.w + px * 2 + 1, h: ln.h + px * 2, color: '#' + bg });
+  ann.push({ id: S.uid++, type: 'whiteout', x: ln.x - px, y: ln.y - px, w: ln.w + px * 2 + 1, h: ln.h + px * 2, color: '#' + bg, srcLine: ln.text + '@' + (ln.x | 0) + ',' + (ln.y | 0) });
   const t = { id: S.uid++, type: 'text', x: ln.x, y: ln.base - ln.size * 0.95, text: ln.text, color: '#' + fg, size: +ln.size.toFixed(1), font: m.kind, bold: ln.bold, italic: ln.italic };
   ann.push(t); S.sel = { pi, id: t.id }; S.editing = t.id; S.tool = 'select'; drawLayer(pi); updateUi();
 }
@@ -401,15 +438,34 @@ async function rasterizeRedacted(bytes, idx) {
 }
 
 /* ============ 페이지 작업 ============ */
-async function pageOp(fn, msg) {
+/** 페이지 구조 변경. 추가한 주석(텍스트·도형 등)은 PDF에 굽지 않고 페이지와 함께 이동·복제되어 계속 편집할 수 있다. */
+async function pageOp(fn, annFn, msg) {
   if (!S.bytes) return;
   try {
-    const bytes = await exportPdf(); const d = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const d = await PDFDocument.load(S.bytes, { ignoreEncryption: true });
     const r = await fn(d); const out = await d.save();
-    await loadBytes(out); if (typeof r === 'number') S.cur = r;
+    const arr = S.pages.map(p => JSON.parse(JSON.stringify(p.ann)));
+    const ann = annFn ? annFn(arr) : arr;
+    if (typeof r === 'number') S.cur = r;
+    await loadBytes(out, { keepAnn: ann });
     if (msg) toast(msg);
   } catch (e) { console.error(e); toast('작업 실패: ' + e.message); }
 }
+/** 페이지를 90°(cw=true: 오른쪽) 돌릴 때 그 페이지 주석의 좌표 변환 (W,H = 돌리기 전 화면 크기) */
+function rotateAnn(list, cw, W, H) {
+  const P = (x, y) => (cw ? [H - y, x] : [y, W - x]);
+  for (const o of list) {
+    if (RECTLIKE.includes(o.type)) {
+      const [x0, y0] = P(o.x, o.y), [x1, y1] = P(o.x + o.w, o.y + o.h);
+      const nb = { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
+      if (o.type === 'image' || o.type === 'highlight' || o.type === 'whiteout' || o.type === 'redact' || o.type === 'rect' || o.type === 'ellipse') Object.assign(o, nb);
+    } else if (o.type === 'text') {
+      const b = bbox(o), [cx, cy] = P(b.x + b.w / 2, b.y + b.h / 2); o.x = cx - b.w / 2; o.y = cy - b.h / 2; // 글자는 세우고 위치만 이동
+    } else if ('x1' in o) { [o.x1, o.y1] = P(o.x1, o.y1); [o.x2, o.y2] = P(o.x2, o.y2); }
+    else if (o.pts) o.pts = o.pts.map(p => P(p[0], p[1]));
+  }
+}
+const reId = list => list.map(o => ({ ...o, id: S.uid++ }));
 function parseRange(s, n) {
   const set = new Set();
   for (const part of s.split(',')) {
@@ -441,7 +497,7 @@ export function initEditor({ onToPpt }) {
   const app = $('#ed-app');
   const openFile = async f => {
     if (!f) return;
-    try { await openPdfBytes(new Uint8Array(await f.arrayBuffer()), f.name); toast(`${f.name} 열기 완료`); }
+    try { await openPdfBytes(new Uint8Array(await f.arrayBuffer()), f.name); if (matchMedia('(max-width: 760px)').matches) fit(); toast(`${f.name} 열기 완료 · PDF 글자는 더블클릭(또는 ✎ 글자수정)으로 바로 수정할 수 있어요`, 4500); }
     catch (e) { console.error(e); toast('PDF를 열 수 없습니다: ' + (e.message || e)); }
   };
   $('#ed-open').onchange = e => { openFile(e.target.files[0]); e.target.value = ''; };
@@ -461,7 +517,7 @@ export function initEditor({ onToPpt }) {
   const setZoom = z => { S.zoom = Math.max(0.3, Math.min(4, z)); if (S.bytes) buildPages(); updateUi(); };
   $('#ed-zin').onclick = () => setZoom(S.zoom * 1.15);
   $('#ed-zout').onclick = () => setZoom(S.zoom / 1.15);
-  const fit = () => { if (!S.bytes) return; const mw = Math.max(...S.pages.map(p => p.w)); setZoom(($('#ed-scroll').clientWidth - 28) / mw); };
+  function fit() { if (!S.bytes) return; const mw = Math.max(...S.pages.map(p => p.w)); setZoom(($('#ed-scroll').clientWidth - 20) / mw); }
   $('#ed-fit').onclick = fit;
 
   $$('[data-tool]').forEach(b => b.onclick = async () => {
@@ -474,26 +530,45 @@ export function initEditor({ onToPpt }) {
   $('#ed-img').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) await addImageObj(await readImageFile(f)); };
 
   // 속성
-  $('#p-color').oninput = e => { S.style.color = e.target.value; const o = selObj(); if (o) { if (o.type === 'text') o.color = e.target.value; else if ('stroke' in o) o.stroke = e.target.value; else if (o.type === 'highlight') o.color = e.target.value; drawLayer(S.sel.pi); } };
+  $('#p-color').oninput = e => {
+    const v = e.target.value; S.style.color = v; if (S.tool === 'highlight') S.style.hl = v;
+    const o = selObj();
+    if (o) { if (o.type === 'text') o.color = v; else if ('stroke' in o) o.stroke = v; else if (o.type === 'highlight') o.color = v; drawLayer(S.sel.pi); }
+  };
   $('#p-color').onchange = () => selObj() && pushHist();
   $('#p-size').onchange = e => { const v = +e.target.value || 12; const o = selObj(); if (o?.type === 'text') { o.size = v; S.style.size = v; drawLayer(S.sel.pi); pushHist(); } else { S.style.sw = v; if (o?.sw) { o.sw = v; drawLayer(S.sel.pi); pushHist(); } else S.style.size = v; } };
   $('#p-font').onchange = e => { S.style.font = e.target.value; const o = selObj(); if (o?.type === 'text') { o.font = e.target.value; drawLayer(S.sel.pi); pushHist(); } };
   for (const k of ['bold', 'italic']) $('#p-' + k).onclick = e => { S.style[k] = !S.style[k]; e.currentTarget.classList.toggle('on', S.style[k]); const o = selObj(); if (o?.type === 'text') { o[k] = S.style[k]; drawLayer(S.sel.pi); pushHist(); } };
-  $('#p-fill').onclick = e => { const o = selObj(); if (o && (o.type === 'rect' || o.type === 'ellipse')) { o.fill = o.fill ? null : S.style.color; drawLayer(S.sel.pi); pushHist(); } else toast('도형을 선택한 뒤 눌러 채우기를 켜고 끌 수 있습니다'); };
+  $('#p-fill').onclick = () => {
+    const o = selObj();
+    if (o && (o.type === 'rect' || o.type === 'ellipse')) { o.fill = o.fill ? null : S.style.fillc; drawLayer(S.sel.pi); pushHist(); updateUi(); }
+    else { S.style.fill = S.style.fill ? null : S.style.fillc; updateUi(); toast(S.style.fill ? '새로 그리는 사각형·원이 채워집니다 (채우기 색은 옆 색 상자)' : '새 도형 채우기 끔'); }
+  };
+  // 채우기 색: 선택한 도형(사각형·원) 채움, 형광펜/지우개 박스 색, 없으면 다음 도형의 기본 채움색
+  $('#p-fillc').oninput = e => {
+    const v = e.target.value; S.style.fillc = v; const o = selObj();
+    if (o && (o.type === 'rect' || o.type === 'ellipse')) { o.fill = v; drawLayer(S.sel.pi); }
+    else if (o && (o.type === 'whiteout' || o.type === 'highlight')) { o.color = v; drawLayer(S.sel.pi); }
+    else if (S.style.fill) S.style.fill = v;
+    if (!o) S.style.hl = S.tool === 'highlight' ? v : S.style.hl;
+    updateUi();
+  };
+  $('#p-fillc').onchange = () => selObj() && pushHist();
   const del = () => { const o = selObj(); if (!o) return; const a = S.pages[S.sel.pi]; a.ann = a.ann.filter(x => x !== o); const pi = S.sel.pi; S.sel = null; drawLayer(pi); pushHist(); };
   $('#ed-del').onclick = del;
 
   // 페이지 도구
-  $('#pg-rotl').onclick = () => pageOp(d => { const p = d.getPage(S.cur); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 270) % 360 }); return S.cur; });
-  $('#pg-rotr').onclick = () => pageOp(d => { const p = d.getPage(S.cur); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 90) % 360 }); return S.cur; });
-  $('#pg-del').onclick = () => { if (S.pages.length < 2) return toast('마지막 페이지는 삭제할 수 없습니다'); pageOp(d => { d.removePage(S.cur); return Math.max(0, S.cur - 1); }, '페이지 삭제'); };
-  $('#pg-up').onclick = () => S.cur > 0 && pageOp(async d => { const p = d.getPage(S.cur); d.removePage(S.cur); d.insertPage(S.cur - 1, p); return S.cur - 1; });
-  $('#pg-down').onclick = () => S.cur < S.pages.length - 1 && pageOp(async d => { const p = d.getPage(S.cur); d.removePage(S.cur); d.insertPage(S.cur + 1, p); return S.cur + 1; });
-  $('#pg-dup').onclick = () => pageOp(async d => { const [p] = await d.copyPages(d, [S.cur]); d.insertPage(S.cur + 1, p); return S.cur + 1; }, '페이지 복제');
-  $('#pg-blank').onclick = () => pageOp(d => { const r = d.getPage(S.cur).getSize(); d.insertPage(S.cur + 1, [r.width, r.height]); return S.cur + 1; }, '빈 페이지 추가');
+  $('#pg-rotl').onclick = () => { const i = S.cur, { w, h } = S.pages[i]; pageOp(d => { const p = d.getPage(i); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 270) % 360 }); return i; }, arr => { rotateAnn(arr[i], false, w, h); return arr; }); };
+  $('#pg-rotr').onclick = () => { const i = S.cur, { w, h } = S.pages[i]; pageOp(d => { const p = d.getPage(i); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 90) % 360 }); return i; }, arr => { rotateAnn(arr[i], true, w, h); return arr; }); };
+  $('#pg-del').onclick = () => { if (S.pages.length < 2) return toast('마지막 페이지는 삭제할 수 없습니다'); const i = S.cur; pageOp(d => { d.removePage(i); return Math.max(0, i - 1); }, arr => { arr.splice(i, 1); return arr; }, '페이지 삭제'); };
+  $('#pg-up').onclick = () => { const i = S.cur; if (i > 0) pageOp(async d => { const p = d.getPage(i); d.removePage(i); d.insertPage(i - 1, p); return i - 1; }, arr => { [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]]; return arr; }); };
+  $('#pg-down').onclick = () => { const i = S.cur; if (i < S.pages.length - 1) pageOp(async d => { const p = d.getPage(i); d.removePage(i); d.insertPage(i + 1, p); return i + 1; }, arr => { [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]]; return arr; }); };
+  $('#pg-dup').onclick = () => { const i = S.cur; pageOp(async d => { const [p] = await d.copyPages(d, [i]); d.insertPage(i + 1, p); return i + 1; }, arr => { arr.splice(i + 1, 0, reId(arr[i])); return arr; }, '페이지 복제'); };
+  $('#pg-blank').onclick = () => { const i = S.cur; pageOp(d => { const pg = d.getPage(i), r = pg.getSize(), rot = ((pg.getRotation().angle % 360) + 360) % 360; const np = d.insertPage(i + 1, rot === 90 || rot === 270 ? [r.height, r.width] : [r.width, r.height]); return i + 1; }, arr => { arr.splice(i + 1, 0, []); return arr; }, '빈 페이지 추가'); };
   $('#pg-merge').onchange = async e => {
     const files = [...e.target.files]; e.target.value = '';
-    await pageOp(async d => { for (const f of files) { const s = await PDFDocument.load(await f.arrayBuffer(), { ignoreEncryption: true }); const ps = await d.copyPages(s, s.getPageIndices()); ps.forEach(p => d.addPage(p)); } }, `${files.length}개 PDF 병합`);
+    let added = 0;
+    await pageOp(async d => { for (const f of files) { const s = await PDFDocument.load(await f.arrayBuffer(), { ignoreEncryption: true }); const ps = await d.copyPages(s, s.getPageIndices()); ps.forEach(p => d.addPage(p)); added += ps.length; } }, arr => { for (let k = 0; k < added; k++) arr.push([]); return arr; }, `${files.length}개 PDF 병합`);
   };
   $('#pg-extract').onclick = async () => {
     if (!S.bytes) return;
@@ -510,6 +585,8 @@ export function initEditor({ onToPpt }) {
   };
   $('#ed-toppt').onclick = async () => { const f = await currentPdfFile(); if (!f) return toast('먼저 PDF를 여세요'); onToPpt(f); };
   $('#ed-side').onclick = () => app.classList.toggle('side-open');
+  $('#ed-scroll').addEventListener('pointerdown', () => app.classList.remove('side-open'));
+  $('#ed-more').onclick = () => { const b = $('.ed-bar'); S.userMore = true; b.classList.toggle('collapsed'); };
 
   // 찾기
   $('#ed-find').oninput = async e => {
@@ -551,6 +628,7 @@ export function initEditor({ onToPpt }) {
     else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); restore(S.hi + 1); }
     else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); $('#ed-save').click(); }
     else if (e.key === 'Delete' || e.key === 'Backspace') { if (S.sel) { e.preventDefault(); del(); } }
+    else if ((e.key === 'Enter' || e.key === 'F2') && selObj()?.type === 'text') { e.preventDefault(); S.editing = S.sel.id; drawLayer(S.sel.pi); }
     else if (e.key === 'Escape') { S.tool = 'select'; S.sel = null; S.pages.forEach((_, i) => drawLayer(i)); updateUi(); }
     else if (S.sel && e.key.startsWith('Arrow')) { e.preventDefault(); const o = selObj(), d = e.shiftKey ? 10 : 1; moveBy(o, e.key === 'ArrowLeft' ? -d : e.key === 'ArrowRight' ? d : 0, e.key === 'ArrowUp' ? -d : e.key === 'ArrowDown' ? d : 0); drawLayer(S.sel.pi); }
   });
