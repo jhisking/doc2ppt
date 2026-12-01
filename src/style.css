@@ -102,3 +102,9 @@ dialog::backdrop { background: #0008; }
   .ed-bar.collapsed .grp:not(:first-child):not(.tools) { display: none; }
   .ed-bar.collapsed #ed-toppt { display: none; }
 }
+
+.pg.decomp canvas.base { visibility: hidden; }
+#ed-status { font-size: 12px; color: var(--pri); margin-left: 6px; white-space: nowrap; }
+#ed-pages[data-mode=edittext] .pg.decomp .layer svg [data-id] { pointer-events: all; }
+#ed-pages[data-mode=edittext] .pg.decomp .txt { pointer-events: auto; }
+#ed-pages[data-mode=edittext] .pg.decomp .layer { cursor: default; touch-action: pan-x pan-y pinch-zoom; }

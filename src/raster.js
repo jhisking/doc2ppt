@@ -99,6 +99,9 @@ export async function rasterToLines(canvas, langs, log = () => {}, { noGrid = fa
   for (const f of live) {
     const fit = choose(f);
     if (!fit || fit.score < (segments ? ACCEPT_CLEAN : ACCEPT)) continue;
+    const core = fit.text.replace(/\s/g, '');
+    if (/^[^0-9A-Za-z가-힣ぁ-ヿ一-鿿]{1,2}$/.test(core)) continue;   // 기호·구두점만 있는 조각(아이콘 오인식)은 글자로 보지 않음
+    if (core.length === 1 && (!/[0-9가-힣]/.test(core) || fit.score < 0.6)) continue;
     nAcc++; sum += fit.score;
     lines.push({
       text: fit.text, face: fit.face, kind: fit.kind, bold: fit.bold, italic: false, fg: f.col.fg, bg: f.col.bg,

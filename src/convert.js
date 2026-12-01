@@ -8,6 +8,7 @@ import { rasterToLines, eraseAccepted } from './raster.js';
 import { composite, similarity, composeItems } from './compose.js';
 import { reconstructPage } from './reconstruct.js';
 import { aborted } from './ocrlayout.js';
+import { toParagraphs, runsOf } from './textmerge.js';
 
 export { analyzeBox };
 const MAX_SIDE = 2800;
@@ -79,7 +80,7 @@ function naturalWidth(text, face, bold, italic, sizePx) {
 }
 
 /** PDF 텍스트 줄 → 통일된 라인 모델 */
-function pdfLineModel(ln, ctx, W, H) {
+export function pdfLineModel(ln, ctx, W, H) {
   const col = analyzeBox(ctx, ln, W, H);
   const m = matchFont(ln.fontName, ln.text, { kind: ln.cssKind });
   let face = m.face, kind = m.kind, bold = ln.bold;
@@ -203,7 +204,8 @@ async function buildPptx(pages) {
     const ox = (first.widthIn - pg.widthIn * k) / 2, oy = (first.heightIn - pg.heightIn * k) / 2;
     slide.addImage({ data: pg.canvas.toDataURL('image/jpeg', 0.9), x: ox, y: oy, w: pg.widthIn * k, h: pg.heightIn * k });
     const inPerPx = k / pg.pxPerIn, ptPerPx = 72 * inPerPx;
-    for (const ln of pg.lines) {
+    for (const p of toParagraphs(pg.lines.map((l, i) => ({ ...l, z: i })))) { addParagraph(slide, p, inPerPx, ox, oy, k); }
+    for (const ln of []) {
       const sizePt = Math.max(4, ln.sizePx * ptPerPx);
       const fm = fontMetrics(ln.face, ln.bold);
       const topIn = ln.baselineY * inPerPx - fm.ascent * sizePt / 72;       // PPT는 상자 상단에서 ascent만큼 내려온 곳이 첫 기준선
@@ -239,8 +241,13 @@ function addReconSlide(pptx, slide, pg, first) {
   const col = c => (c || '000000').replace('#', '').toUpperCase();
   const tr = a => Math.max(0, Math.min(100, Math.round((1 - (a ?? 1)) * 100)));
   const lineOpt = (stroke, lw, sa) => stroke ? { color: col(stroke), width: Math.max(0.25, lw * k), transparency: tr(sa) } : { type: 'none' };
-  for (const it of r.items) {
-    if (it.type === 'picture') slide.addImage({ data: it.data, x: ox + it.x * u, y: oy + it.y * u, w: it.w * u, h: it.h * u });
+  // 쪼개진 글자 조각을 문장·문단 단위 텍스트 상자로 병합
+  const texts = r.items.filter(i => i.type === 'text');
+  const paras = toParagraphs(texts.map(t => ({ ...t.line, z: t.z })));
+  const items = [...r.items.filter(i => i.type !== 'text'), ...paras.map(p => ({ type: 'para', z: p.z, para: p, S: texts[0]?.S || 1 }))].sort((a, b) => a.z - b.z);
+  for (const it of items) {
+    if (it.type === 'para') addParagraph(slide, it.para, k / (it.S * 72), ox, oy, k);
+    else if (it.type === 'picture') slide.addImage({ data: it.data, x: ox + it.x * u, y: oy + it.y * u, w: it.w * u, h: it.h * u });
     else if (it.type === 'rect' || it.type === 'ellipse') {
       slide.addShape(it.type === 'rect' ? pptx.ShapeType.rect : pptx.ShapeType.ellipse, {
         x: ox + it.x * u, y: oy + it.y * u, w: Math.max(0.005, it.w * u), h: Math.max(0.005, it.h * u),
@@ -272,4 +279,38 @@ function addReconSlide(pptx, slide, pg, first) {
       });
     }
   }
+}
+
+/** 문단(여러 줄) 하나를 PPT 텍스트 상자 하나로: 줄은 부드러운 줄바꿈, 줄 간격은 원본에 맞춤 */
+function addParagraph(slide, p, inPerPx, ox, oy, k) {
+  const ptPerPx = 72 * inPerPx, sizePt = Math.max(4, p.sizePx * ptPerPx), fm = fontMetrics(p.face, p.bold);
+  const LH = (fm.ascent + fm.descent) * sizePt;                        // 배수 1.0일 때의 줄 높이(pt)
+  const n = p.lines.length, pitchPt = n > 1 ? p.pitchPx * ptPerPx : LH;
+  const mult = n > 1 ? Math.max(0.6, Math.min(3, pitchPt / LH)) : 1;
+  // 비례 줄간격에서 첫 줄 기준선 = 상자 위 + mult·LH − descent
+  const topPt = p.baselineY * ptPerPx - mult * LH + fm.descent * sizePt;
+  const heightPt = mult * LH * n;
+  const xs = p.lines.map(l => l.ink.x), cs = p.lines.map(l => l.ink.x + l.ink.w / 2);
+  const spread = a => Math.max(...a) - Math.min(...a);
+  const center = n > 1 && spread(xs) > p.sizePx * 0.6 && spread(cs) < spread(xs) * 0.5;
+  const left = center ? p.ink.x : Math.min(...p.lines.map(l => l.originX));
+  const widthPx = p.ink.w + Math.abs(p.spacingPx || 0) * 2 + p.sizePx * 0.6;
+  const ptOf = r => +Math.max(4, r.sizePx * ptPerPx).toFixed(1);
+  const mixed = p.lines.some(l => runsOf(l).length > 1);
+  let text;
+  if (!mixed && n === 1) text = p.lines[0].text;
+  else {
+    text = [];
+    p.lines.forEach((l, li) => {
+      const rs = runsOf(l);
+      rs.forEach((r, ri) => text.push({ text: r.text, options: { fontFace: r.face, fontSize: ptOf(r), color: r.fg, bold: r.bold, italic: !!r.italic, breakLine: ri === rs.length - 1 && li < n - 1 } }));
+    });
+  }
+  slide.addText(text, {
+    x: ox + left * inPerPx, y: oy + topPt / 72, w: widthPx * inPerPx, h: heightPt / 72,
+    fontFace: p.face, fontSize: +sizePt.toFixed(1), color: p.fg, bold: p.bold, italic: p.italic,
+    margin: 0, wrap: false, valign: 'top', align: center ? 'center' : 'left', fit: 'none',
+    charSpacing: +Math.max(-3, Math.min(12, (p.spacingPx || 0) * ptPerPx)).toFixed(2), lineSpacingMultiple: +mult.toFixed(3),
+  });
+  void k;
 }

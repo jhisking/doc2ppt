@@ -85,6 +85,7 @@
         <button class="btn primary" id="ed-save">💾<span class="lb"> 저장</span></button>
         <button class="btn" id="ed-undo" title="실행 취소 (Ctrl+Z)">↶</button>
         <button class="btn" id="ed-redo" title="다시 실행 (Ctrl+Y)">↷</button>
+        <button class="btn on" id="ed-obj" title="PDF를 그림·도형·글자 객체로 분해해 각각 편집">🧩<span class="lb"> 객체 편집</span></button>
         <button class="btn more-btn" id="ed-more" title="옵션 보기/숨기기">⋯</button>
         <button class="btn" id="ed-toppt">📊<span class="lb"> PPT로 변환</span></button>
       </div>
@@ -118,7 +119,7 @@
         <input id="ed-find" type="search" placeholder="🔍 찾기">
         <button class="btn sm" id="ed-zout">−</button><span id="ed-zoomv">110%</span><button class="btn sm" id="ed-zin">＋</button>
         <button class="btn sm" id="ed-fit" title="폭 맞춤">↔</button>
-        <span id="ed-pageinfo"></span>
+        <span id="ed-pageinfo"></span><span id="ed-status" aria-live="polite"></span>
         <button class="btn sm side-btn" id="ed-side">☰ 페이지</button>
       </div>
     </div>

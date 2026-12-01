@@ -1,8 +1,11 @@
 // Acrobat 스타일 PDF 편집기: 렌더링은 pdf.js, 저장은 pdf-lib (전부 브라우저 내)
-import { PDFDocument, StandardFonts, rgb, pushGraphicsState, popGraphicsState, concatTransformationMatrix, LineCapStyle } from 'pdf-lib';
+import { PDFDocument, PDFName, StandardFonts, rgb, pushGraphicsState, popGraphicsState, concatTransformationMatrix, LineCapStyle } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { openPdf, renderPage } from './pdfjs.js';
-import { pdfPageLines, analyzeBox } from './convert.js';
+import { pdfPageLines, analyzeBox, pdfLineModel } from './convert.js';
+import { reconstructPage } from './reconstruct.js';
+import { toParagraphs } from './textmerge.js';
+import { cancelOcr } from './ocrlayout.js';
 import { matchFont } from './fonts.js';
 import { $, $$, download, toast, baseName } from './util.js';
 
@@ -25,14 +28,16 @@ async function nanumBytes(bold) {
 const S = {
   name: 'document.pdf', bytes: null, doc: null, pages: [], images: {}, els: [], lines: {},
   zoom: 1.1, tool: 'select', sel: null, cur: 0, hist: [], hi: -1, uid: 1, editing: null, dirty: false,
-  style: { color: '#e11d48', size: 18, sw: 2, font: 'sans', bold: false, italic: false, fill: null, fillc: '#ffe14d', hl: '#ffe14d' },
+  objMode: true, style: { color: '#e11d48', size: 18, sw: 2, font: 'sans', bold: false, italic: false, fill: null, fillc: '#ffe14d', hl: '#ffe14d' },
 };
 const T = { highlight: '#ffe14d' };
 const RECTLIKE = ['rect', 'ellipse', 'highlight', 'whiteout', 'redact', 'image'];
 const DRAG_TOOLS = ['rect', 'ellipse', 'line', 'arrow', 'highlight', 'whiteout', 'redact', 'draw'];
 
 /* ============ 기하 ============ */
+const polyPts = o => o.segs.flatMap(s => (s.p ? s.p.reduce((a, v, i) => (i % 2 ? (a[a.length - 1].push(v), a) : (a.push([v]), a)), []) : []));
 function bbox(o) {
+  if (o.type === 'poly') { const p = polyPts(o), xs = p.map(q => q[0]), ys = p.map(q => q[1]), x = Math.min(...xs), y = Math.min(...ys); return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }; }
   if (RECTLIKE.includes(o.type)) return { x: o.x, y: o.y, w: o.w, h: o.h };
   if (o.type === 'text') return { x: o.x, y: o.y, w: o.w || o._w || 20, h: o._h || o.size * 1.2 };
   if (o.type === 'line' || o.type === 'arrow') {
@@ -48,15 +53,19 @@ function setBBox(o, nb) {
   if (RECTLIKE.includes(o.type)) { Object.assign(o, { x: nb.x, y: nb.y, w: Math.max(4, nb.w), h: Math.max(4, nb.h) }); return; }
   if (o.type === 'text') { o.x = nb.x; o.y = nb.y; o.w = Math.max(20, nb.w); return; }
   const sx = ob.w ? nb.w / ob.w : 1, sy = ob.h ? nb.h / ob.h : 1;
+  if (o.type === 'poly') { for (const s of o.segs) if (s.p) s.p = s.p.map((v, i) => (i % 2 ? nb.y + (v - ob.y) * sy : nb.x + (v - ob.x) * sx)); return; }
   const mx = x => nb.x + (x - ob.x) * sx, my = y => nb.y + (y - ob.y) * sy;
   if (o.type === 'line' || o.type === 'arrow') { [o.x1, o.y1, o.x2, o.y2] = [mx(o.x1), my(o.y1), mx(o.x2), my(o.y2)]; }
   else o.pts = o.pts.map(p => [mx(p[0]), my(p[1])]);
 }
 function moveBy(o, dx, dy) {
+  if (o.type === 'poly') { for (const s of o.segs) if (s.p) s.p = s.p.map((v, i) => v + (i % 2 ? dy : dx)); return; }
   if ('x' in o) { o.x += dx; o.y += dy; }
   if ('x1' in o) { o.x1 += dx; o.y1 += dy; o.x2 += dx; o.y2 += dy; }
   if (o.pts) o.pts = o.pts.map(p => [p[0] + dx, p[1] + dy]);
 }
+const baseOff = o => o.size * (0.3465 + (o.lh || 1.2) / 2);          // 첫 줄 기준선 위치(상자 위 기준)
+const isDecomp = pi => !!S.pages[pi]?.ann.some(a => a.type === '__decomp');
 const find = (pi, id) => S.pages[pi]?.ann.find(o => o.id === id);
 const selObj = () => S.sel && find(S.sel.pi, S.sel.id);
 
@@ -89,6 +98,7 @@ async function restore(i) {
   if (s.bytes !== S.bytes) await loadBytes(s.bytes, { keepAnn: ann, push: false });
   else { S.pages.forEach((p, k) => (p.ann = ann[k] || [])); S.sel = null; S.pages.forEach((_, k) => drawLayer(k)); }
   updateUi();
+  S.els.forEach((e, k) => e.rendered && enqueueDecomp(k));   // 분해 이전 시점으로 돌아간 페이지는 다시 분해
 }
 function updateUi() {
   $('#ed-empty').hidden = !!S.bytes;
@@ -141,6 +151,7 @@ async function renderCanvas(i) {
   const c = el.canvas;
   await renderPage(page, S.zoom * dpr, c);
   c.style.width = '100%'; c.style.height = '100%';
+  if (S.els[i]) { S.els[i].rendered = true; enqueueDecomp(i); }
 }
 async function buildThumbs() {
   const host = $('#thumbs'); host.replaceChildren();
@@ -165,11 +176,18 @@ function drawLayer(pi) {
   const el = S.els[pi]; if (!el) return;
   const z = S.zoom, ann = S.pages[pi].ann; let svg = '';
   el.txts.replaceChildren();
+  const dec = ann.find(a => a.type === '__decomp');
+  el.w.classList.toggle('decomp', !!dec); el.w.style.background = dec ? dec.bg : '';
   for (const o of ann) {
-    const id = `data-id="${o.id}" pointer-events="all"`;
+    if (o.type === '__decomp') continue;
+    const pe = o.lock ? 'none' : (o.fill || !o.src ? 'all' : 'stroke');
+    const id = (o.lock ? '' : `data-id="${o.id}" `) + `pointer-events="${pe}"`;
+    const stk = o.stroke ? `stroke="${o.stroke}" stroke-width="${(o.sw || 1) * z}" stroke-opacity="${o.sa ?? 1}"` : 'stroke="none"';
+    const fil = `fill="${o.fill || 'none'}" fill-opacity="${o.fa ?? 1}"`;
     switch (o.type) {
-      case 'rect': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="${o.fill || 'none'}" stroke="${o.stroke}" stroke-width="${o.sw * z}"/>`; break;
-      case 'ellipse': svg += `<ellipse ${id} cx="${(o.x + o.w / 2) * z}" cy="${(o.y + o.h / 2) * z}" rx="${o.w / 2 * z}" ry="${o.h / 2 * z}" fill="${o.fill || 'none'}" stroke="${o.stroke}" stroke-width="${o.sw * z}"/>`; break;
+      case 'rect': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" ${fil} ${stk}/>`; break;
+      case 'poly': svg += `<path ${id} d="${o.segs.map(s => (s.c === 0 ? 'M' + s.p[0] * z + ' ' + s.p[1] * z : s.c === 1 ? 'L' + s.p[0] * z + ' ' + s.p[1] * z : s.c === 2 ? 'C' + s.p.map(v => v * z).join(' ') : s.c === 3 ? 'Q' + s.p.map(v => v * z).join(' ') : 'Z')).join(' ')}" fill-rule="evenodd" ${fil} ${stk} stroke-linejoin="round"/>`; break;
+      case 'ellipse': svg += `<ellipse ${id} cx="${(o.x + o.w / 2) * z}" cy="${(o.y + o.h / 2) * z}" rx="${o.w / 2 * z}" ry="${o.h / 2 * z}" ${fil} ${stk}/>`; break;
       case 'highlight': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="${o.color}" style="mix-blend-mode:multiply" opacity=".55"/>`; break;
       case 'whiteout': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="${o.color}"/>`; break;
       case 'redact': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="#000" stroke="#f43" stroke-dasharray="4 3"/>`; break;
@@ -184,7 +202,7 @@ function drawLayer(pi) {
         const d = document.createElement('div'); d.className = 'txt'; d.dataset.id = o.id;
         Object.assign(d.style, {
           left: o.x * z + 'px', top: o.y * z + 'px', fontSize: o.size * z + 'px', color: o.color, fontFamily: CSS_FONT[o.font] || CSS_FONT.sans,
-          fontWeight: o.bold ? '700' : '400', fontStyle: o.italic ? 'italic' : 'normal', lineHeight: '1.2',
+          fontWeight: o.bold ? '700' : '400', fontStyle: o.italic ? 'italic' : 'normal', lineHeight: String(o.lh || 1.2),
           width: o.w ? o.w * z + 'px' : 'auto', whiteSpace: o.w ? 'pre-wrap' : 'pre', wordBreak: o.w ? 'break-all' : 'normal',
         });
         d.textContent = o.text;
@@ -246,11 +264,12 @@ function bindLayer(pi, el) {
     S.cur = pi; updateUi();
     const [x, y] = ptOf(e, el);
     const ann = S.pages[pi].ann;
+    const tool = S.tool === 'edittext' && isDecomp(pi) ? 'select' : S.tool;   // 객체로 분해된 페이지는 글자도 객체이므로 바로 선택·수정
     if (e.target.dataset.h) { // 리사이즈
       const o = selObj(); if (!o) return;
       st = { mode: 'resize', o, b0: bbox(o), x, y }; L.setPointerCapture(e.pointerId); e.preventDefault(); return;
     }
-    if (S.tool === 'select') {
+    if (tool === 'select') {
       const id = +(e.target.closest('[data-id]')?.dataset.id || 0);
       const o = id && find(pi, id);
       const prev = S.sel; S.sel = o ? { pi, id } : null;
@@ -260,15 +279,15 @@ function bindLayer(pi, el) {
       if (!o) hoverClear();
       return;
     }
-    if (S.tool === 'text') {
+    if (tool === 'text') {
       const o = { id: S.uid++, type: 'text', x, y: y - S.style.size * 0.6, text: '텍스트', ...pick(S.style, ['color', 'size', 'font', 'bold', 'italic']) };
       ann.push(o); S.sel = { pi, id: o.id }; S.editing = o.id; S.tool = 'select'; drawLayer(pi); updateUi();
       setTimeout(() => { const d = el.txts.querySelector(`[data-id="${o.id}"]`); if (d) { const r = document.createRange(); r.selectNodeContents(d); const s = getSelection(); s.removeAllRanges(); s.addRange(r); } }, 20);
       e.preventDefault(); return;
     }
-    if (S.tool === 'edittext') { e.preventDefault(); await editExistingText(pi, x, y, el); return; }
-    if (DRAG_TOOLS.includes(S.tool)) {
-      const o = newObj(S.tool, x, y); ann.push(o); S.sel = null;
+    if (tool === 'edittext') { e.preventDefault(); await editExistingText(pi, x, y, el); return; }
+    if (DRAG_TOOLS.includes(tool)) {
+      const o = newObj(tool, x, y); ann.push(o); S.sel = null;
       st = { mode: 'create', o, x, y }; L.setPointerCapture(e.pointerId); e.preventDefault();
     }
   });
@@ -305,12 +324,12 @@ function bindLayer(pi, el) {
     const [x, y] = ptOf(e, el);
     const o = [...S.pages[pi].ann].reverse().find(a => a.type === 'text' && hitText(a, x, y));
     if (o) { S.sel = { pi, id: o.id }; S.editing = o.id; drawLayer(pi); updateUi(); return; }
-    if (S.tool === 'select') await editExistingText(pi, x, y, el, true);
+    if (S.tool === 'select' && !isDecomp(pi)) await editExistingText(pi, x, y, el, true);
   });
   // 글자수정 도구: 마우스를 올리면 수정 가능한 PDF 글자 줄을 표시
   let hoverBusy = false;
   L.addEventListener('pointermove', async e => {
-    if (S.tool !== 'edittext' || st || hoverBusy || e.pointerType === 'touch') return;
+    if (S.tool !== 'edittext' || isDecomp(pi) || st || hoverBusy || e.pointerType === 'touch') return;
     hoverBusy = true;
     try { const [x, y] = ptOf(e, el), ln = await findLine(pi, x, y); showHover(el, ln); } finally { hoverBusy = false; }
   });
@@ -354,6 +373,67 @@ async function editExistingText(pi, x, y, el, silent = false) {
   ann.push(t); S.sel = { pi, id: t.id }; S.editing = t.id; S.tool = 'select'; drawLayer(pi); updateUi();
 }
 
+/* ============ PDF → 객체 분해 (그림·도형·글자를 개별 객체로) ============ */
+const DQ = { queue: [], running: false, ctl: null };
+const setStatus = msg => { const e = $('#ed-status'); if (e) e.textContent = msg; };
+function enqueueDecomp(pi) {
+  if (!S.objMode || !S.bytes || isDecomp(pi) || DQ.queue.includes(pi)) return;
+  DQ.queue.push(pi); runDecomp();
+}
+async function runDecomp() {
+  if (DQ.running) return; DQ.running = true;
+  while (DQ.queue.length && S.objMode) {
+    const pi = DQ.queue.shift(), token = S.bytes;
+    if (isDecomp(pi) || !S.pages[pi]) continue;
+    setStatus(`🧩 ${pi + 1}쪽 객체 분석 중… (대기 ${DQ.queue.length})`);
+    try {
+      DQ.ctl = new AbortController();
+      const objs = await decomposePage(pi, DQ.ctl.signal);
+      if (S.bytes === token && S.pages[pi] && !isDecomp(pi)) { S.pages[pi].ann.unshift(...objs); patchHist(pi, objs, token); drawLayer(pi); updateUi(); }
+    } catch (e) { if (e?.name !== 'AbortError') console.warn('객체 분해 실패', pi + 1, e); }
+  }
+  DQ.running = false; DQ.ctl = null;
+  setStatus(S.objMode && S.pages.length ? '🧩 객체 편집 준비됨' : '');
+}
+/** 분해 결과를 같은 문서 상태의 모든 실행 취소 기록에도 넣어, 되돌려도 분해가 풀리지 않게 한다 */
+function patchHist(pi, objs, token) {
+  for (const s of S.hist) {
+    if (s.bytes !== token) continue;
+    const ann = JSON.parse(s.ann);
+    if (!ann[pi] || ann[pi].some(a => a.type === '__decomp')) continue;
+    ann[pi] = [...JSON.parse(JSON.stringify(objs)), ...ann[pi]]; s.ann = JSON.stringify(ann);
+  }
+}
+async function decomposePage(pi, signal) {
+  const page = await S.doc.getPage(pi + 1);
+  const cv = document.createElement('canvas'), vp = await renderPage(page, 2, cv), ctx = cv.getContext('2d', { willReadFrequently: true });
+  const pl = await pdfPageLines(page, vp);
+  const hasText = pl.reduce((s, l) => s + l.text.length, 0) >= 5;
+  const res = await reconstructPage(page, { textLines: hasText ? pl : null, langs: $('#cv-lang')?.value || 'kor+eng', signal, log: () => {} });
+  const W = res.width, H = res.height, big = (x, y, w, h) => w * h >= W * H * 0.85;
+  const objs = [], lines = [];
+  for (const it of res.items) {
+    const id = S.uid++, z = it.z;
+    if (it.type === 'picture') { const key = 'i' + S.uid++; S.images[key] = it.data; objs.push({ id, type: 'image', img: key, x: it.x, y: it.y, w: it.w, h: it.h, z, src: true, lock: big(it.x, it.y, it.w, it.h) }); }
+    else if (it.type === 'rect' || it.type === 'ellipse') objs.push({ id, type: it.type, x: it.x, y: it.y, w: Math.max(0.5, it.w), h: Math.max(0.5, it.h), fill: it.fill || null, fa: it.fa, stroke: it.stroke || null, sw: it.lw || 0, sa: it.sa, z, src: true, lock: !!it.fill && big(it.x, it.y, it.w, it.h) });
+    else if (it.type === 'line') objs.push({ id, type: 'line', x1: it.x1, y1: it.y1, x2: it.x2, y2: it.y2, stroke: it.stroke, sw: it.lw || 1, sa: it.sa, z, src: true });
+    else if (it.type === 'poly') objs.push({ id, type: 'poly', segs: it.segs, fill: it.fill || null, fa: it.fa, stroke: it.stroke || null, sw: it.lw || 0, sa: it.sa, z, src: true });
+    else if (it.type === 'text') lines.push({ ...it.line, z, S: it.S });
+  }
+  if (hasText) for (const l of pl) lines.push({ ...pdfLineModel(l, ctx, cv.width, cv.height), z: 1e9, S: 2 });
+  const pt = l => ({ ...l, originX: l.originX / l.S, baselineY: l.baselineY / l.S, sizePx: l.sizePx / l.S, spacingPx: (l.spacingPx || 0) / l.S, ink: { x: l.ink.x / l.S, y: l.ink.y / l.S, w: l.ink.w / l.S, h: l.ink.h / l.S }, runs: undefined });
+  for (const p of toParagraphs(lines.map(pt))) {
+    const size = p.sizePx, n = p.lines.length, lh = n > 1 ? Math.max(0.8, Math.min(3, p.pitchPx / size)) : 1.2;
+    const xs = p.lines.map(l => l.ink.x), cs = p.lines.map(l => l.ink.x + l.ink.w / 2), sp = a => Math.max(...a) - Math.min(...a);
+    const centered = n > 1 && sp(xs) > size * 0.6 && sp(cs) < sp(xs) * 0.5;
+    const mk = (text, x, base, count) => ({ id: S.uid++, type: 'text', x, y: base - size * (0.3465 + (count > 1 ? lh : 1.2) / 2), text, size: +size.toFixed(2), lh: count > 1 ? +lh.toFixed(3) : 1.2, color: '#' + p.fg, font: p.kind || 'sans', bold: !!p.bold, italic: !!p.italic, z: p.z, src: true });
+    if (centered) p.lines.forEach(l => objs.push(mk(l.text, l.originX, l.baselineY, 1)));
+    else objs.push(mk(p.text, Math.min(...p.lines.map(l => l.originX)), p.baselineY, n));
+  }
+  objs.sort((a, b) => a.z - b.z);
+  return [{ id: S.uid++, type: '__decomp', bg: '#' + res.bgColor }, ...objs];
+}
+
 /* ============ 내보내기 (pdf-lib) ============ */
 const hexRgb = h => { const n = parseInt(toHex(h).slice(1), 16); return rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255); };
 const STD = {
@@ -366,7 +446,7 @@ async function getFont(doc, cache, o) {
   if (!cache[key]) cache[key] = await doc.embedFont(StandardFonts[std[o.bold && o.italic ? 3 : o.bold ? 1 : o.italic ? 2 : 0]]);
   try { cache[key].encodeText(o.text); return cache[key]; } catch { /* 한글 등 → Nanum */ }
   const nk = 'nanum' + (o.bold ? 'B' : 'R');
-  if (!cache[nk]) cache[nk] = await doc.embedFont(await nanumBytes(o.bold), { subset: true });
+  if (!cache[nk]) cache[nk] = await doc.embedFont(await nanumBytes(o.bold), { subset: false });
   return cache[nk];
 }
 function wrapText(font, text, size, maxW) {
@@ -391,18 +471,27 @@ export async function exportPdf() {
   for (let pi = 0; pi < S.pages.length; pi++) {
     const ann = S.pages[pi].ann; if (!ann.length) continue;
     const page = pages[pi], rot = ((page.getRotation().angle % 360) + 360) % 360, { width: w0, height: h0 } = page.getSize();
-    const H = rot === 90 || rot === 270 ? w0 : h0;
+    const H = rot === 90 || rot === 270 ? w0 : h0, Wd = rot === 90 || rot === 270 ? h0 : w0;
+    const dec = ann.find(a => a.type === '__decomp');
+    if (dec) page.node.set(PDFName.of('Contents'), doc.context.obj([]));   // 객체로 분해된 페이지: 원본 내용을 제거하고 객체로 다시 구성
     page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...matrixFor(rot, w0, h0)));
     const Y = y => H - y; // 화면(top-left) → 위쪽이 +인 화면 좌표
+    if (dec && dec.bg && dec.bg.toLowerCase() !== '#ffffff') page.drawRectangle({ x: 0, y: 0, width: Wd, height: H, color: hexRgb(dec.bg) });
     for (const o of ann) {
       switch (o.type) {
-        case 'rect': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, borderColor: hexRgb(o.stroke), borderWidth: o.sw, color: o.fill ? hexRgb(o.fill) : undefined }); break;
-        case 'ellipse': page.drawEllipse({ x: o.x + o.w / 2, y: Y(o.y + o.h / 2), xScale: o.w / 2, yScale: o.h / 2, borderColor: hexRgb(o.stroke), borderWidth: o.sw, color: o.fill ? hexRgb(o.fill) : undefined }); break;
+        case '__decomp': break;
+        case 'poly': {
+          const d = o.segs.map(s => (s.c === 0 ? 'M' + s.p[0] + ' ' + s.p[1] : s.c === 1 ? 'L' + s.p[0] + ' ' + s.p[1] : s.c === 2 ? 'C' + s.p.join(' ') : s.c === 3 ? 'Q' + s.p.join(' ') : 'Z')).join(' ');
+          page.drawSvgPath(d, { x: 0, y: H, color: o.fill ? hexRgb(o.fill) : undefined, opacity: o.fa ?? 1, borderColor: o.stroke ? hexRgb(o.stroke) : undefined, borderWidth: o.stroke ? (o.sw || 1) : 0, borderOpacity: o.sa ?? 1 });
+          break;
+        }
+        case 'rect': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, borderColor: o.stroke ? hexRgb(o.stroke) : undefined, borderWidth: o.stroke ? (o.sw || 1) : 0, color: o.fill ? hexRgb(o.fill) : undefined, opacity: o.fa ?? 1, borderOpacity: o.sa ?? 1 }); break;
+        case 'ellipse': page.drawEllipse({ x: o.x + o.w / 2, y: Y(o.y + o.h / 2), xScale: o.w / 2, yScale: o.h / 2, borderColor: o.stroke ? hexRgb(o.stroke) : undefined, borderWidth: o.stroke ? (o.sw || 1) : 0, color: o.fill ? hexRgb(o.fill) : undefined, opacity: o.fa ?? 1, borderOpacity: o.sa ?? 1 }); break;
         case 'highlight': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, color: hexRgb(o.color), opacity: 0.4 }); break;
         case 'whiteout': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, color: hexRgb(o.color) }); break;
         case 'redact': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, color: rgb(0, 0, 0) }); if (!redactPages.includes(pi)) redactPages.push(pi); break;
         case 'line': case 'arrow': {
-          const ln = (a, b, c, d) => page.drawLine({ start: { x: a, y: Y(b) }, end: { x: c, y: Y(d) }, thickness: o.sw, color: hexRgb(o.stroke), lineCap: LineCapStyle.Round });
+          const ln = (a, b, c, d) => page.drawLine({ start: { x: a, y: Y(b) }, end: { x: c, y: Y(d) }, thickness: o.sw || 1, color: hexRgb(o.stroke), opacity: o.sa ?? 1, lineCap: LineCapStyle.Round });
           ln(o.x1, o.y1, o.x2, o.y2);
           if (o.type === 'arrow') { const h = arrowHead(o); ln(h[0][0], h[0][1], h[1][0], h[1][1]); ln(h[1][0], h[1][1], h[2][0], h[2][1]); }
           break;
@@ -414,7 +503,7 @@ export async function exportPdf() {
         }
         case 'text': {
           const font = await getFont(doc, fcache, o), lines = wrapText(font, o.text, o.size, o.w);
-          lines.forEach((t, i) => { if (t) page.drawText(t, { x: o.x, y: Y(o.y + o.size * 0.95 + i * o.size * 1.2), size: o.size, font, color: hexRgb(o.color) }); });
+          lines.forEach((t, i) => { if (t) page.drawText(t, { x: o.x, y: Y(o.y + baseOff(o) + i * o.size * (o.lh || 1.2)), size: o.size, font, color: hexRgb(o.color) }); });
         }
       }
     }
@@ -541,13 +630,13 @@ export function initEditor({ onToPpt }) {
   for (const k of ['bold', 'italic']) $('#p-' + k).onclick = e => { S.style[k] = !S.style[k]; e.currentTarget.classList.toggle('on', S.style[k]); const o = selObj(); if (o?.type === 'text') { o[k] = S.style[k]; drawLayer(S.sel.pi); pushHist(); } };
   $('#p-fill').onclick = () => {
     const o = selObj();
-    if (o && (o.type === 'rect' || o.type === 'ellipse')) { o.fill = o.fill ? null : S.style.fillc; drawLayer(S.sel.pi); pushHist(); updateUi(); }
+    if (o && (o.type === 'rect' || o.type === 'ellipse' || o.type === 'poly')) { o.fill = o.fill ? null : S.style.fillc; drawLayer(S.sel.pi); pushHist(); updateUi(); }
     else { S.style.fill = S.style.fill ? null : S.style.fillc; updateUi(); toast(S.style.fill ? '새로 그리는 사각형·원이 채워집니다 (채우기 색은 옆 색 상자)' : '새 도형 채우기 끔'); }
   };
   // 채우기 색: 선택한 도형(사각형·원) 채움, 형광펜/지우개 박스 색, 없으면 다음 도형의 기본 채움색
   $('#p-fillc').oninput = e => {
     const v = e.target.value; S.style.fillc = v; const o = selObj();
-    if (o && (o.type === 'rect' || o.type === 'ellipse')) { o.fill = v; drawLayer(S.sel.pi); }
+    if (o && (o.type === 'rect' || o.type === 'ellipse' || o.type === 'poly')) { o.fill = v; drawLayer(S.sel.pi); }
     else if (o && (o.type === 'whiteout' || o.type === 'highlight')) { o.color = v; drawLayer(S.sel.pi); }
     else if (S.style.fill) S.style.fill = v;
     if (!o) S.style.hl = S.tool === 'highlight' ? v : S.style.hl;
@@ -558,8 +647,8 @@ export function initEditor({ onToPpt }) {
   $('#ed-del').onclick = del;
 
   // 페이지 도구
-  $('#pg-rotl').onclick = () => { const i = S.cur, { w, h } = S.pages[i]; pageOp(d => { const p = d.getPage(i); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 270) % 360 }); return i; }, arr => { rotateAnn(arr[i], false, w, h); return arr; }); };
-  $('#pg-rotr').onclick = () => { const i = S.cur, { w, h } = S.pages[i]; pageOp(d => { const p = d.getPage(i); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 90) % 360 }); return i; }, arr => { rotateAnn(arr[i], true, w, h); return arr; }); };
+  $('#pg-rotl').onclick = () => { if (isDecomp(S.cur)) return toast('객체로 분해된 페이지는 회전할 수 없습니다. 🧩 객체 편집을 끄고 PDF를 다시 열면 회전할 수 있어요.', 5000); const i = S.cur, { w, h } = S.pages[i]; pageOp(d => { const p = d.getPage(i); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 270) % 360 }); return i; }, arr => { rotateAnn(arr[i], false, w, h); return arr; }); };
+  $('#pg-rotr').onclick = () => { if (isDecomp(S.cur)) return toast('객체로 분해된 페이지는 회전할 수 없습니다. 🧩 객체 편집을 끄고 PDF를 다시 열면 회전할 수 있어요.', 5000); const i = S.cur, { w, h } = S.pages[i]; pageOp(d => { const p = d.getPage(i); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 90) % 360 }); return i; }, arr => { rotateAnn(arr[i], true, w, h); return arr; }); };
   $('#pg-del').onclick = () => { if (S.pages.length < 2) return toast('마지막 페이지는 삭제할 수 없습니다'); const i = S.cur; pageOp(d => { d.removePage(i); return Math.max(0, i - 1); }, arr => { arr.splice(i, 1); return arr; }, '페이지 삭제'); };
   $('#pg-up').onclick = () => { const i = S.cur; if (i > 0) pageOp(async d => { const p = d.getPage(i); d.removePage(i); d.insertPage(i - 1, p); return i - 1; }, arr => { [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]]; return arr; }); };
   $('#pg-down').onclick = () => { const i = S.cur; if (i < S.pages.length - 1) pageOp(async d => { const p = d.getPage(i); d.removePage(i); d.insertPage(i + 1, p); return i + 1; }, arr => { [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]]; return arr; }); };
@@ -585,6 +674,12 @@ export function initEditor({ onToPpt }) {
   };
   $('#ed-toppt').onclick = async () => { const f = await currentPdfFile(); if (!f) return toast('먼저 PDF를 여세요'); onToPpt(f); };
   $('#ed-side').onclick = () => app.classList.toggle('side-open');
+  $('#ed-obj').onclick = () => {
+    S.objMode = !S.objMode; $('#ed-obj').classList.toggle('on', S.objMode);
+    if (S.objMode) { S.els.forEach((e, i) => e.rendered && enqueueDecomp(i)); toast('🧩 객체 편집 켬: 페이지를 그림·도형·글자 객체로 분해해 각각 선택·이동·수정할 수 있어요'); }
+    else { DQ.queue.length = 0; DQ.ctl?.abort(); cancelOcr(); setStatus(''); toast('객체 편집을 껐습니다 (이미 분해된 페이지는 그대로 유지)'); }
+  };
+  $('#ed-obj').classList.toggle('on', S.objMode);
   $('#ed-scroll').addEventListener('pointerdown', () => app.classList.remove('side-open'));
   $('#ed-more').onclick = () => { const b = $('.ed-bar'); S.userMore = true; b.classList.toggle('collapsed'); };
 
@@ -592,9 +687,13 @@ export function initEditor({ onToPpt }) {
   $('#ed-find').oninput = async e => {
     const q = e.target.value.trim().toLowerCase(); S.finds = [];
     if (q && S.bytes) {
-      for (let pi = 0; pi < S.pages.length; pi++) for (const l of await pageLines(pi)) {
-        let i = l.text.toLowerCase().indexOf(q);
-        while (i >= 0) { S.finds.push({ pi, x: l.x + l.w * i / l.text.length, y: l.y, w: l.w * q.length / l.text.length, h: l.h }); i = l.text.toLowerCase().indexOf(q, i + 1); }
+      for (let pi = 0; pi < S.pages.length; pi++) {
+        for (const o of S.pages[pi].ann) if (o.type === 'text' && o.text.toLowerCase().includes(q)) { const b = bbox(o); S.finds.push({ pi, x: b.x, y: b.y, w: b.w, h: b.h }); }
+        if (isDecomp(pi)) continue;   // 분해된 페이지는 글자 객체로 이미 검색됨
+        for (const l of await pageLines(pi)) {
+          let i = l.text.toLowerCase().indexOf(q);
+          while (i >= 0) { S.finds.push({ pi, x: l.x + l.w * i / l.text.length, y: l.y, w: l.w * q.length / l.text.length, h: l.h }); i = l.text.toLowerCase().indexOf(q, i + 1); }
+        }
       }
       if (S.finds[0]) S.els[S.finds[0].pi].w.scrollIntoView({ block: 'start', behavior: 'smooth' });
       toast(`${S.finds.length}건 찾음`);
