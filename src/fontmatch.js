@@ -91,7 +91,7 @@ export function fitText(ctx, box, bgHex, texts, { prefer = null, grid = null, W 
     if (!text || !text.trim()) continue;
     const ko = HANGUL.test(text);
     let list = (ko ? KOREAN : LATIN).filter(([n]) => installed(n, ko || n === 'Malgun Gothic' || n === 'Batang'));
-    if (only) list = [[only, (ko ? KOREAN : LATIN).find(([n]) => n === only)?.[1] || LATIN.find(([n]) => n === only)?.[1] || 'sans']];
+    if (only) { const hit = [...KOREAN, ...LATIN].find(([n]) => n === only); const okFor = !ko || KOREAN.some(([n]) => n === only); if (hit && okFor) list = [hit]; }
     for (const [name, kind] of list) {
       const R = renderMask(text, name, 'normal', src.gh), B = renderMask(text, name, 'bold', src.gh);
       if (!R || !B) continue;

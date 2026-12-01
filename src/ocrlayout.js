@@ -8,7 +8,7 @@ export const setBest = v => { useBest = v; };
 async function getWorker(langs, onProgress) {
   if (!worker || workerLangs !== langs + useBest) {
     if (worker) await worker.terminate();
-    worker = await createWorker(langs.split('+'), 1, { ...(useBest ? BEST : {}), logger: m => onProgress?.(m.status, m.progress ?? 0) });
+    worker = await createWorker(langs.split('+'), useBest ? 3 : 1, { ...(useBest ? BEST : {}), logger: m => onProgress?.(m.status, m.progress ?? 0) });
     workerLangs = langs + useBest;
   }
   return worker;

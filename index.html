@@ -48,9 +48,13 @@
     </label>
     <label>PDF 처리 방식
       <select id="cv-mode">
-        <option value="auto">자동 (텍스트 있으면 원본 글꼴 사용, 스캔본이면 OCR)</option>
+        <option value="auto">자동 (그림·도형·글자를 개별 객체로 복원)</option>
         <option value="ocr">항상 OCR (글꼴이 깨진 PDF용)</option>
+        <option value="flat">객체 분해 끄기 (배경을 한 장 이미지로)</option>
       </select>
+    </label>
+    <label>PDF 페이지 범위 (비우면 전체)
+      <input id="cv-range" type="text" placeholder="예: 1-5,8" style="font:inherit;padding:7px 8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)">
     </label>
     <label class="chk"><input type="checkbox" id="cv-erase" checked> 배경 이미지에서 글자 지우기 (끄면 글자가 이중으로 보일 수 있음)</label>
     <button class="btn primary" id="cv-go" disabled>PPT로 변환</button>

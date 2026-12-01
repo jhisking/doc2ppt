@@ -5,7 +5,8 @@ import { matchFont, cleanName, styleFromName } from './fonts.js';
 import { fitText, fontMetrics } from './fontmatch.js';
 import { analyzeBox, eraseInk } from './color.js';
 import { rasterToLines, eraseAccepted } from './raster.js';
-import { composite, similarity } from './compose.js';
+import { composite, similarity, composeItems } from './compose.js';
+import { reconstructPage } from './reconstruct.js';
 
 export { analyzeBox };
 const MAX_SIDE = 2800;
@@ -112,7 +113,8 @@ export async function convertFiles(files, opt) {
     const tag = `[${fi}/${files.length}] ${file.name}`;
     if (/pdf$/i.test(file.type) || /\.pdf$/i.test(file.name)) {
       const doc = await openPdf(new Uint8Array(await file.arrayBuffer()));
-      for (let p = 1; p <= doc.numPages; p++) {
+      const wanted = parseRange(opt.range, doc.numPages);
+      for (const p of wanted) {
         log(`${tag} - PDF ${p}/${doc.numPages}쪽 분석`, 0);
         const page = await doc.getPage(p);
         const base = page.getViewport({ scale: 1 });
@@ -121,11 +123,20 @@ export async function convertFiles(files, opt) {
         const vp = await renderPage(page, scale, canvas);
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         const orig = cloneCanvas(canvas);
-        let lines = [], source = 'PDF 텍스트', grid = null, stat = null;
         const pl = opt.mode === 'ocr' ? [] : await pdfPageLines(page, vp);
-        if (pl.reduce((s, l) => s + l.text.length, 0) >= 5) lines = pl.map(l => pdfLineModel(l, ctx, canvas.width, canvas.height));
-        else { source = 'OCR'; stat = await doRaster(canvas, `${tag} - ${p}쪽`); lines = stat.lines; grid = stat.grid; }
-        pages.push({ canvas, orig, widthIn: base.width / 72, heightIn: base.height / 72, lines, source, grid, stat, pxPerIn: canvas.width / (base.width / 72) });
+        const hasText = pl.reduce((s, l) => s + l.text.length, 0) >= 5;
+        let recon = null;
+        if (opt.mode !== 'flat') {
+          try {
+            recon = await reconstructPage(page, { textLines: hasText ? pl : null, langs: opt.langs, log: (m, pr) => log(`${tag} - ${p}쪽 ${m}`, pr) });
+            if (hasText) for (const l of pl) recon.items.push({ type: 'text', z: 1e9, line: pdfLineModel(l, ctx, canvas.width, canvas.height), S: scale });
+          } catch (e) { console.warn('객체 분해 실패, 이미지 방식으로 대체', e); recon = null; }
+        }
+        if (recon) { pages.push({ recon, scale, canvas, orig, widthIn: base.width / 72, heightIn: base.height / 72, lines: recon.items.filter(i => i.type === 'text').map(i => i.line), source: '객체 분해', pxPerIn: scale * 72 }); page.cleanup(); continue; }
+        let lines = [], grid = null, stat = null;
+        if (hasText) lines = pl.map(l => pdfLineModel(l, ctx, canvas.width, canvas.height));
+        else { stat = await doRaster(canvas, `${tag} - ${p}쪽`); lines = stat.lines; grid = stat.grid; }
+        pages.push({ canvas, orig, widthIn: base.width / 72, heightIn: base.height / 72, lines, source: hasText ? 'PDF 텍스트' : 'OCR', grid, stat, pxPerIn: canvas.width / (base.width / 72) });
         page.cleanup();
       }
     } else {
@@ -142,8 +153,17 @@ export async function convertFiles(files, opt) {
 
   const fontReport = new Map();
   const quality = [];
-  pages.forEach((pg, i) => {
-    log(`${i + 1}/${pages.length}쪽 배경 정리·품질 점검`, i / pages.length);
+  for (let i = 0; i < pages.length; i++) {
+    const pg = pages[i];
+    log(`${i + 1}/${pages.length}쪽 품질 점검`, i / pages.length);
+    if (pg.recon) {
+      for (const l of pg.lines) { const key = `${l.fontName || '(이미지에서 추정)'} → ${l.face}${l.bold ? ' Bold' : ''}`; fontReport.set(key, (fontReport.get(key) || 0) + 1); }
+      const comp = await composeItems(pg.recon, pg.scale), sim = similarity(pg.orig, comp);
+      const st = pg.recon.stats;
+      quality.push({ ...sim, accepted: st.texts, total: st.texts, shapes: st.shapes, pictures: st.pictures });
+      opt.preview?.({ orig: pg.orig, result: comp, index: i, sim, accepted: st.texts, total: st.texts, stats: st });
+      continue;
+    }
     const ctx = pg.canvas.getContext('2d', { willReadFrequently: true }), W = pg.canvas.width, H = pg.canvas.height;
     if (opt.erase !== false) {
       if (pg.grid) eraseAccepted(ctx, pg.lines, W, H, pg.grid);
@@ -157,7 +177,7 @@ export async function convertFiles(files, opt) {
     const sim = similarity(pg.orig, comp);
     quality.push({ ...sim, accepted: pg.stat ? pg.stat.accepted : pg.lines.length, total: pg.stat ? pg.stat.total : pg.lines.length });
     opt.preview?.({ orig: pg.orig, result: comp, index: i, sim, accepted: quality[i].accepted, total: quality[i].total });
-  });
+  }
 
   const blob = await buildPptx(pages);
   return {
@@ -175,6 +195,7 @@ async function buildPptx(pages) {
   pptx.layout = 'SRC';
   for (const pg of pages) {
     const slide = pptx.addSlide();
+    if (pg.recon) { addReconSlide(pptx, slide, pg, first); continue; }
     const k = Math.min(first.widthIn / pg.widthIn, first.heightIn / pg.heightIn);
     const ox = (first.widthIn - pg.widthIn * k) / 2, oy = (first.heightIn - pg.heightIn * k) / 2;
     slide.addImage({ data: pg.canvas.toDataURL('image/jpeg', 0.9), x: ox, y: oy, w: pg.widthIn * k, h: pg.heightIn * k });
@@ -194,4 +215,58 @@ async function buildPptx(pages) {
     }
   }
   return pptx.write({ outputType: 'blob' });
+}
+
+function parseRange(s, n) {
+  if (!s || !s.trim()) return Array.from({ length: n }, (_, i) => i + 1);
+  const set = new Set();
+  for (const part of s.split(',')) {
+    const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/); if (!m) continue;
+    const a = +m[1], b = +(m[2] || m[1]);
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) if (i >= 1 && i <= n) set.add(i);
+  }
+  return set.size ? [...set].sort((x, y) => x - y) : Array.from({ length: n }, (_, i) => i + 1);
+}
+
+/** 복원된 객체(그림·도형·텍스트)를 슬라이드에 개별 객체로 추가 */
+function addReconSlide(pptx, slide, pg, first) {
+  const r = pg.recon, k = Math.min(first.widthIn / pg.widthIn, first.heightIn / pg.heightIn);
+  const ox = (first.widthIn - pg.widthIn * k) / 2, oy = (first.heightIn - pg.heightIn * k) / 2, u = k / 72;  // pt → in
+  slide.background = { color: r.bgColor };
+  const col = c => (c || '000000').replace('#', '').toUpperCase();
+  const tr = a => Math.max(0, Math.min(100, Math.round((1 - (a ?? 1)) * 100)));
+  const lineOpt = (stroke, lw, sa) => stroke ? { color: col(stroke), width: Math.max(0.25, lw * k), transparency: tr(sa) } : { type: 'none' };
+  for (const it of r.items) {
+    if (it.type === 'picture') slide.addImage({ data: it.data, x: ox + it.x * u, y: oy + it.y * u, w: it.w * u, h: it.h * u });
+    else if (it.type === 'rect' || it.type === 'ellipse') {
+      slide.addShape(it.type === 'rect' ? pptx.ShapeType.rect : pptx.ShapeType.ellipse, {
+        x: ox + it.x * u, y: oy + it.y * u, w: Math.max(0.005, it.w * u), h: Math.max(0.005, it.h * u),
+        fill: it.fill ? { color: col(it.fill), transparency: tr(it.fa) } : { type: 'none' }, line: lineOpt(it.stroke, it.lw, it.sa),
+      });
+    } else if (it.type === 'line') {
+      const x = Math.min(it.x1, it.x2), y = Math.min(it.y1, it.y2), w = Math.abs(it.x2 - it.x1), h = Math.abs(it.y2 - it.y1);
+      slide.addShape(pptx.ShapeType.line, { x: ox + x * u, y: oy + y * u, w: w * u, h: h * u, flipV: (it.x2 - it.x1) * (it.y2 - it.y1) < 0, line: lineOpt(it.stroke, it.lw, it.sa) });
+    } else if (it.type === 'poly') {
+      const b = it.bbox, pts = [];
+      for (const s of it.segs) {
+        const P = (x, y) => ({ x: (x - b.x) * u, y: (y - b.y) * u });
+        if (s.c === 0) pts.push({ ...P(s.p[0], s.p[1]), moveTo: true });
+        else if (s.c === 1) pts.push(P(s.p[0], s.p[1]));
+        else if (s.c === 2) pts.push({ ...P(s.p[4], s.p[5]), curve: { type: 'cubic', x1: (s.p[0] - b.x) * u, y1: (s.p[1] - b.y) * u, x2: (s.p[2] - b.x) * u, y2: (s.p[3] - b.y) * u } });
+        else if (s.c === 3) pts.push({ ...P(s.p[2], s.p[3]), curve: { type: 'quadratic', x1: (s.p[0] - b.x) * u, y1: (s.p[1] - b.y) * u } });
+        else pts.push({ close: true });
+      }
+      slide.addShape(pptx.ShapeType.custGeom, { x: ox + b.x * u, y: oy + b.y * u, w: Math.max(0.01, b.w * u), h: Math.max(0.01, b.h * u), fill: it.fill ? { color: col(it.fill), transparency: tr(it.fa) } : { type: 'none' }, line: lineOpt(it.stroke, it.lw, it.sa), points: pts });
+    } else if (it.type === 'text') {
+      const ln = it.line, inPerPx = k / (it.S * 72), ptPerPx = 72 * inPerPx;
+      const sizePt = Math.max(4, ln.sizePx * ptPerPx), fm = fontMetrics(ln.face, ln.bold);
+      const topIn = ln.baselineY * inPerPx - fm.ascent * sizePt / 72, hIn = (fm.ascent + fm.descent) * sizePt / 72;
+      const widthPx = ln.ink.w + Math.abs(ln.spacingPx || 0) * 2 + ln.sizePx * 0.5;
+      slide.addText(ln.text, {
+        x: ox + ln.originX * inPerPx, y: oy + topIn, w: widthPx * inPerPx, h: hIn, fontFace: ln.face, fontSize: +sizePt.toFixed(1), color: ln.fg,
+        bold: ln.bold, italic: ln.italic, margin: 0, wrap: false, valign: 'top', align: 'left', fit: 'none',
+        charSpacing: +Math.max(-3, Math.min(12, (ln.spacingPx || 0) * ptPerPx)).toFixed(2), lineSpacingMultiple: 1,
+      });
+    }
+  }
 }

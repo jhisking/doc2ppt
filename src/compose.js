@@ -23,3 +23,26 @@ export function similarity(a, b) {
   const n = A.length / 4;
   return { all: 1 - s / n / 255, text: 1 - Math.min(1, (ink / n) / 255 * 6) };
 }
+
+/** 복원된 객체들을 한 캔버스에 합성 (PPT에서 보일 모습의 근사) */
+export async function composeItems(res, scale = 1.2) {
+  const c = document.createElement('canvas'); c.width = Math.round(res.width * scale); c.height = Math.round(res.height * scale);
+  const x = c.getContext('2d'); x.fillStyle = '#' + res.bgColor; x.fillRect(0, 0, c.width, c.height);
+  const rgba = (hex, a = 1) => { const n = parseInt(hex.replace('#', ''), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; };
+  for (const it of res.items) {
+    x.save(); x.scale(scale, scale);
+    if (it.type === 'rect') { if (it.fill) { x.fillStyle = rgba(it.fill, it.fa); x.fillRect(it.x, it.y, it.w, it.h); } if (it.stroke) { x.strokeStyle = rgba(it.stroke, it.sa); x.lineWidth = it.lw; x.strokeRect(it.x, it.y, it.w, it.h); } }
+    else if (it.type === 'ellipse') { x.beginPath(); x.ellipse(it.x + it.w / 2, it.y + it.h / 2, it.w / 2, it.h / 2, 0, 0, 7); if (it.fill) { x.fillStyle = rgba(it.fill, it.fa); x.fill(); } if (it.stroke) { x.strokeStyle = rgba(it.stroke, it.sa); x.lineWidth = it.lw; x.stroke(); } }
+    else if (it.type === 'line') { x.strokeStyle = rgba(it.stroke, it.sa); x.lineWidth = it.lw; x.beginPath(); x.moveTo(it.x1, it.y1); x.lineTo(it.x2, it.y2); x.stroke(); }
+    else if (it.type === 'poly') { x.beginPath(); for (const s of it.segs) { if (s.c === 0) x.moveTo(...s.p); else if (s.c === 1) x.lineTo(...s.p); else if (s.c === 2) x.bezierCurveTo(...s.p); else if (s.c === 3) x.quadraticCurveTo(...s.p); else x.closePath(); } if (it.fill) { x.fillStyle = rgba(it.fill, it.fa); x.fill('evenodd'); } if (it.stroke) { x.strokeStyle = rgba(it.stroke, it.sa); x.lineWidth = it.lw; x.stroke(); } }
+    else if (it.type === 'picture') { const im = new Image(); im.src = it.data; await im.decode(); x.drawImage(im, it.x, it.y, it.w, it.h); }
+    else if (it.type === 'text') {
+      const l = it.line, k = 1 / it.S; x.scale(k, k);
+      x.font = `${l.bold ? 'bold ' : ''}${l.sizePx}px "${l.face}", sans-serif`; x.fillStyle = '#' + l.fg; x.textBaseline = 'alphabetic';
+      try { x.letterSpacing = (l.spacingPx || 0) + 'px'; } catch { /* */ }
+      x.fillText(l.text, l.originX, l.baselineY);
+    }
+    x.restore();
+  }
+  return c;
+}

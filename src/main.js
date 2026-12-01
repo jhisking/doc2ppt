@@ -43,12 +43,12 @@ $('#cv-go').onclick = async () => {
   const t0 = performance.now();
   try {
     result = await convertFiles(files, {
-      langs: $('#cv-lang').value, mode: $('#cv-mode').value, erase: $('#cv-erase').checked,
+      langs: $('#cv-lang').value, mode: $('#cv-mode').value, erase: $('#cv-erase').checked, range: $('#cv-range').value,
       onProgress: (m, p) => { $('#cv-msg').textContent = m; $('#cv-bar').style.width = Math.round((p || 0) * 100) + '%'; },
-      preview: ({ orig, result: res, index, sim }) => {
+      preview: ({ orig, result: res, index, sim, stats }) => {
         const box = document.createElement('figure'); box.className = 'cmp';
         const mk = (c, cap) => { const t = document.createElement('canvas'); t.width = 360; t.height = Math.round(360 * c.height / c.width); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); const f = document.createElement('figure'); f.append(t, Object.assign(document.createElement('figcaption'), { textContent: cap })); return f; };
-        box.append(mk(orig, `원본 ${index + 1}쪽`), mk(res, `변환 결과 미리보기 (일치도 ${(sim.all * 100).toFixed(1)}%, 글자 영역 ${(sim.text * 100).toFixed(0)}%)`));
+        box.append(mk(orig, `원본 ${index + 1}쪽`), mk(res, `변환 결과 미리보기 (일치도 ${(sim.all * 100).toFixed(1)}%${stats ? `, 그림 ${stats.pictures} · 도형 ${stats.shapes} · 글자 ${stats.texts}` : ''})`));
         $('#cv-prev').appendChild(box);
       },
     });
