@@ -1,0 +1,565 @@
+// Acrobat 스타일 PDF 편집기: 렌더링은 pdf.js, 저장은 pdf-lib (전부 브라우저 내)
+import { PDFDocument, StandardFonts, rgb, pushGraphicsState, popGraphicsState, concatTransformationMatrix, LineCapStyle } from 'pdf-lib';
+import fontkit from '@pdf-lib/fontkit';
+import { openPdf, renderPage } from './pdfjs.js';
+import { pdfPageLines, analyzeBox } from './convert.js';
+import { matchFont } from './fonts.js';
+import { $, $$, download, toast, baseName } from './util.js';
+
+const CSS_FONT = {
+  sans: 'Helvetica, Arial, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif',
+  serif: '"Times New Roman", Times, Batang, "Apple Myungjo", serif',
+  mono: '"Courier New", Courier, monospace',
+};
+const NANUM = {
+  r: 'https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/nanumgothic/NanumGothic-Regular.ttf',
+  b: 'https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/nanumgothic/NanumGothic-Bold.ttf',
+};
+const nanumCache = {};
+async function nanumBytes(bold) {
+  const k = bold ? 'b' : 'r';
+  if (!nanumCache[k]) nanumCache[k] = fetch(NANUM[k]).then(r => { if (!r.ok) throw new Error('font'); return r.arrayBuffer(); });
+  return nanumCache[k];
+}
+
+const S = {
+  name: 'document.pdf', bytes: null, doc: null, pages: [], images: {}, els: [], lines: {},
+  zoom: 1.1, tool: 'select', sel: null, cur: 0, hist: [], hi: -1, uid: 1, editing: null, dirty: false,
+  style: { color: '#e11d48', size: 18, sw: 2, font: 'sans', bold: false, italic: false },
+};
+const T = { highlight: '#ffe14d' };
+const RECTLIKE = ['rect', 'ellipse', 'highlight', 'whiteout', 'redact', 'image'];
+const DRAG_TOOLS = ['rect', 'ellipse', 'line', 'arrow', 'highlight', 'whiteout', 'redact', 'draw'];
+
+/* ============ 기하 ============ */
+function bbox(o) {
+  if (RECTLIKE.includes(o.type)) return { x: o.x, y: o.y, w: o.w, h: o.h };
+  if (o.type === 'text') return { x: o.x, y: o.y, w: o.w || o._w || 20, h: o._h || o.size * 1.2 };
+  if (o.type === 'line' || o.type === 'arrow') {
+    const x = Math.min(o.x1, o.x2), y = Math.min(o.y1, o.y2);
+    return { x, y, w: Math.abs(o.x2 - o.x1), h: Math.abs(o.y2 - o.y1) };
+  }
+  const xs = o.pts.map(p => p[0]), ys = o.pts.map(p => p[1]);
+  const x = Math.min(...xs), y = Math.min(...ys);
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+}
+function setBBox(o, nb) {
+  const ob = bbox(o);
+  if (RECTLIKE.includes(o.type)) { Object.assign(o, { x: nb.x, y: nb.y, w: Math.max(4, nb.w), h: Math.max(4, nb.h) }); return; }
+  if (o.type === 'text') { o.x = nb.x; o.y = nb.y; o.w = Math.max(20, nb.w); return; }
+  const sx = ob.w ? nb.w / ob.w : 1, sy = ob.h ? nb.h / ob.h : 1;
+  const mx = x => nb.x + (x - ob.x) * sx, my = y => nb.y + (y - ob.y) * sy;
+  if (o.type === 'line' || o.type === 'arrow') { [o.x1, o.y1, o.x2, o.y2] = [mx(o.x1), my(o.y1), mx(o.x2), my(o.y2)]; }
+  else o.pts = o.pts.map(p => [mx(p[0]), my(p[1])]);
+}
+function moveBy(o, dx, dy) {
+  if ('x' in o) { o.x += dx; o.y += dy; }
+  if ('x1' in o) { o.x1 += dx; o.y1 += dy; o.x2 += dx; o.y2 += dy; }
+  if (o.pts) o.pts = o.pts.map(p => [p[0] + dx, p[1] + dy]);
+}
+const find = (pi, id) => S.pages[pi]?.ann.find(o => o.id === id);
+const selObj = () => S.sel && find(S.sel.pi, S.sel.id);
+
+/* ============ 문서 로드 / 히스토리 ============ */
+async function loadBytes(bytes, { keepAnn = null, push = true } = {}) {
+  S.bytes = bytes;
+  S.doc = await openPdf(bytes);
+  S.pages = [];
+  for (let i = 1; i <= S.doc.numPages; i++) {
+    const p = await S.doc.getPage(i); const v = p.getViewport({ scale: 1 });
+    S.pages.push({ w: v.width, h: v.height, ann: keepAnn?.[i - 1] || [] });
+  }
+  S.lines = {}; S.sel = null; S.cur = Math.min(S.cur, S.pages.length - 1);
+  buildPages(); buildThumbs();
+  if (push) pushHist(true);
+  updateUi();
+}
+const snapAnn = () => JSON.stringify(S.pages.map(p => p.ann));
+function pushHist(reset = false) {
+  if (reset && S.hi < 0) S.hist = [];
+  S.hist = S.hist.slice(0, S.hi + 1);
+  S.hist.push({ bytes: S.bytes, ann: snapAnn() });
+  if (S.hist.length > 60) S.hist.shift();
+  S.hi = S.hist.length - 1; S.dirty = true; updateUi();
+}
+async function restore(i) {
+  if (i < 0 || i >= S.hist.length) return;
+  S.hi = i; const s = S.hist[i];
+  const ann = JSON.parse(s.ann);
+  if (s.bytes !== S.bytes) await loadBytes(s.bytes, { keepAnn: ann, push: false });
+  else { S.pages.forEach((p, k) => (p.ann = ann[k] || [])); S.sel = null; S.pages.forEach((_, k) => drawLayer(k)); }
+  updateUi();
+}
+function updateUi() {
+  $('#ed-empty').hidden = !!S.bytes;
+  $('#ed-undo').disabled = S.hi <= 0; $('#ed-redo').disabled = S.hi >= S.hist.length - 1;
+  $('#ed-zoomv').textContent = Math.round(S.zoom * 100) + '%';
+  $('#ed-pageinfo').textContent = S.bytes ? `${S.cur + 1} / ${S.pages.length}` : '';
+  $$('[data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === S.tool));
+  $('#ed-pages').dataset.tool = S.tool;
+  const o = selObj();
+  $('#ed-del').disabled = !o;
+  $$('#thumbs .th').forEach((t, i) => t.classList.toggle('cur', i === S.cur));
+  const s = o || S.style;
+  if (o) {
+    $('#p-color').value = toHex(o.color || o.stroke || S.style.color);
+    if (o.type === 'text') $('#p-size').value = o.size;
+    else if (o.sw) $('#p-size').value = o.sw;
+  }
+  void s;
+}
+const toHex = c => (/^#[0-9a-f]{6}$/i.test(c) ? c : '#000000');
+
+/* ============ 페이지 렌더링 ============ */
+let io = null;
+function buildPages() {
+  const host = $('#ed-pages'); host.replaceChildren(); S.els = [];
+  io?.disconnect();
+  io = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { io.unobserve(en.target); renderCanvas(+en.target.dataset.i); } }), { root: $('#ed-scroll'), rootMargin: '800px 0px' });
+  const z = S.zoom;
+  S.pages.forEach((p, i) => {
+    const w = document.createElement('div'); w.className = 'pg'; w.dataset.i = i;
+    w.style.width = p.w * z + 'px'; w.style.height = p.h * z + 'px';
+    w.innerHTML = '<canvas class="base"></canvas><div class="layer"><svg class="ov"></svg><div class="txts"></div><div class="finds"></div><div class="selbox" hidden><i class="handle" data-h="1"></i></div></div><span class="pn"></span>';
+    w.querySelector('.pn').textContent = i + 1;
+    host.appendChild(w);
+    const el = { w, canvas: w.querySelector('canvas'), svg: w.querySelector('svg'), txts: w.querySelector('.txts'), selbox: w.querySelector('.selbox'), finds: w.querySelector('.finds'), layer: w.querySelector('.layer') };
+    S.els[i] = el; bindLayer(i, el); drawLayer(i); io.observe(w);
+  });
+}
+async function renderCanvas(i) {
+  const el = S.els[i]; if (!el) return;
+  const page = await S.doc.getPage(i + 1);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const c = el.canvas;
+  await renderPage(page, S.zoom * dpr, c);
+  c.style.width = '100%'; c.style.height = '100%';
+}
+async function buildThumbs() {
+  const host = $('#thumbs'); host.replaceChildren();
+  for (let i = 0; i < S.pages.length; i++) {
+    const t = document.createElement('button'); t.className = 'th'; t.title = `${i + 1}쪽`;
+    t.innerHTML = `<canvas></canvas><span>${i + 1}</span>`;
+    t.onclick = () => { S.cur = i; S.els[i].w.scrollIntoView({ block: 'start', behavior: 'smooth' }); updateUi(); $('#ed-app').classList.remove('side-open'); };
+    host.appendChild(t);
+  }
+  for (let i = 0; i < S.pages.length; i++) {
+    const c = host.children[i]?.querySelector('canvas'); if (!c) return;
+    const page = await S.doc.getPage(i + 1);
+    await renderPage(page, 130 / S.pages[i].w, c);
+  }
+}
+
+/* ============ 주석 레이어 그리기 ============ */
+const esc = s => String(s).replace(/"/g, '&quot;');
+let raf = {};
+const redraw = pi => { cancelAnimationFrame(raf[pi]); raf[pi] = requestAnimationFrame(() => drawLayer(pi)); };
+function drawLayer(pi) {
+  const el = S.els[pi]; if (!el) return;
+  const z = S.zoom, ann = S.pages[pi].ann; let svg = '';
+  el.txts.replaceChildren();
+  for (const o of ann) {
+    const id = `data-id="${o.id}" pointer-events="all"`;
+    switch (o.type) {
+      case 'rect': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="${o.fill || 'none'}" stroke="${o.stroke}" stroke-width="${o.sw * z}"/>`; break;
+      case 'ellipse': svg += `<ellipse ${id} cx="${(o.x + o.w / 2) * z}" cy="${(o.y + o.h / 2) * z}" rx="${o.w / 2 * z}" ry="${o.h / 2 * z}" fill="${o.fill || 'none'}" stroke="${o.stroke}" stroke-width="${o.sw * z}"/>`; break;
+      case 'highlight': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="${o.color}" style="mix-blend-mode:multiply" opacity=".55"/>`; break;
+      case 'whiteout': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="${o.color}"/>`; break;
+      case 'redact': svg += `<rect ${id} x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" fill="#000" stroke="#f43" stroke-dasharray="4 3"/>`; break;
+      case 'image': svg += `<image ${id} href="${S.images[o.img]}" x="${o.x * z}" y="${o.y * z}" width="${o.w * z}" height="${o.h * z}" preserveAspectRatio="none"/>`; break;
+      case 'line': case 'arrow': {
+        svg += `<line ${id} x1="${o.x1 * z}" y1="${o.y1 * z}" x2="${o.x2 * z}" y2="${o.y2 * z}" stroke="${o.stroke}" stroke-width="${o.sw * z}" stroke-linecap="round"/>`;
+        if (o.type === 'arrow') { const hd = arrowHead(o); svg += `<polyline ${id} points="${hd.map(p => p[0] * z + ',' + p[1] * z).join(' ')}" fill="none" stroke="${o.stroke}" stroke-width="${o.sw * z}" stroke-linecap="round" stroke-linejoin="round"/>`; }
+        break;
+      }
+      case 'draw': svg += `<polyline ${id} points="${o.pts.map(p => p[0] * z + ',' + p[1] * z).join(' ')}" fill="none" stroke="${o.stroke}" stroke-width="${o.sw * z}" stroke-linecap="round" stroke-linejoin="round"/>`; break;
+      case 'text': {
+        const d = document.createElement('div'); d.className = 'txt'; d.dataset.id = o.id;
+        Object.assign(d.style, {
+          left: o.x * z + 'px', top: o.y * z + 'px', fontSize: o.size * z + 'px', color: o.color, fontFamily: CSS_FONT[o.font] || CSS_FONT.sans,
+          fontWeight: o.bold ? '700' : '400', fontStyle: o.italic ? 'italic' : 'normal', lineHeight: '1.2',
+          width: o.w ? o.w * z + 'px' : 'auto', whiteSpace: o.w ? 'pre-wrap' : 'pre', wordBreak: o.w ? 'break-all' : 'normal',
+        });
+        d.textContent = o.text;
+        el.txts.appendChild(d);
+        o._w = d.offsetWidth / z; o._h = d.offsetHeight / z;
+        if (S.editing === o.id) { d.contentEditable = 'plaintext-only'; if (d.contentEditable !== 'plaintext-only') d.contentEditable = 'true'; d.classList.add('editing'); setTimeout(() => focusEnd(d), 0); bindEdit(d, o, pi); }
+        break;
+      }
+    }
+  }
+  el.svg.innerHTML = svg;
+  el.svg.setAttribute('width', S.pages[pi].w * z); el.svg.setAttribute('height', S.pages[pi].h * z);
+  // 선택 박스
+  const o = S.sel && S.sel.pi === pi ? find(pi, S.sel.id) : null;
+  if (o) { const b = bbox(o); Object.assign(el.selbox.style, { left: b.x * z - 3 + 'px', top: b.y * z - 3 + 'px', width: b.w * z + 6 + 'px', height: b.h * z + 6 + 'px' }); el.selbox.hidden = false; }
+  else el.selbox.hidden = true;
+  // 검색 결과
+  el.finds.replaceChildren();
+  for (const f of S.finds || []) if (f.pi === pi) {
+    const d = document.createElement('div'); Object.assign(d.style, { left: f.x * z + 'px', top: f.y * z + 'px', width: f.w * z + 'px', height: f.h * z + 'px' }); el.finds.appendChild(d);
+  }
+}
+function arrowHead(o) {
+  const a = Math.atan2(o.y2 - o.y1, o.x2 - o.x1), L = 8 + o.sw * 2.2;
+  return [[o.x2 - L * Math.cos(a - 0.45), o.y2 - L * Math.sin(a - 0.45)], [o.x2, o.y2], [o.x2 - L * Math.cos(a + 0.45), o.y2 - L * Math.sin(a + 0.45)]];
+}
+function focusEnd(d) {
+  d.focus(); const r = document.createRange(); r.selectNodeContents(d); r.collapse(false);
+  const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+}
+function bindEdit(d, o, pi) {
+  d.onblur = () => {
+    S.editing = null; o.text = d.innerText.replace(/\n$/, '');
+    if (!o.text.trim()) { S.pages[pi].ann = S.pages[pi].ann.filter(x => x !== o); S.sel = null; }
+    drawLayer(pi); pushHist();
+  };
+  d.oninput = () => { o.text = d.innerText; };
+  d.onkeydown = e => { if (e.key === 'Escape') d.blur(); e.stopPropagation(); };
+}
+
+/* ============ 포인터 상호작용 ============ */
+function ptOf(e, el) { const r = el.layer.getBoundingClientRect(); return [(e.clientX - r.left) / S.zoom, (e.clientY - r.top) / S.zoom]; }
+function newObj(type, x, y) {
+  const st = S.style, id = S.uid++;
+  switch (type) {
+    case 'rect': case 'ellipse': return { id, type, x, y, w: 0, h: 0, stroke: st.color, sw: st.sw, fill: null };
+    case 'line': case 'arrow': return { id, type, x1: x, y1: y, x2: x, y2: y, stroke: st.color, sw: st.sw };
+    case 'highlight': return { id, type, x, y, w: 0, h: 0, color: T.highlight };
+    case 'whiteout': return { id, type, x, y, w: 0, h: 0, color: '#ffffff' };
+    case 'redact': return { id, type, x, y, w: 0, h: 0 };
+    case 'draw': return { id, type, pts: [[x, y]], stroke: st.color, sw: st.sw };
+  }
+}
+function bindLayer(pi, el) {
+  let st = null;
+  const L = el.layer;
+  L.addEventListener('pointerdown', async e => {
+    if (e.target.closest('.txt.editing')) return;
+    S.cur = pi; updateUi();
+    const [x, y] = ptOf(e, el);
+    const ann = S.pages[pi].ann;
+    if (e.target.dataset.h) { // 리사이즈
+      const o = selObj(); if (!o) return;
+      st = { mode: 'resize', o, b0: bbox(o), x, y }; L.setPointerCapture(e.pointerId); e.preventDefault(); return;
+    }
+    if (S.tool === 'select') {
+      const id = +(e.target.closest('[data-id]')?.dataset.id || 0);
+      const o = id && find(pi, id);
+      const prev = S.sel; S.sel = o ? { pi, id } : null;
+      if (prev && prev.pi !== pi) drawLayer(prev.pi);
+      if (o) { st = { mode: 'move', o, x, y, moved: false }; L.setPointerCapture(e.pointerId); }
+      drawLayer(pi); updateUi(); return;
+    }
+    if (S.tool === 'text') {
+      const o = { id: S.uid++, type: 'text', x, y: y - S.style.size * 0.6, text: '텍스트', ...pick(S.style, ['color', 'size', 'font', 'bold', 'italic']) };
+      ann.push(o); S.sel = { pi, id: o.id }; S.editing = o.id; S.tool = 'select'; drawLayer(pi); updateUi();
+      setTimeout(() => { const d = el.txts.querySelector(`[data-id="${o.id}"]`); if (d) { const r = document.createRange(); r.selectNodeContents(d); const s = getSelection(); s.removeAllRanges(); s.addRange(r); } }, 20);
+      e.preventDefault(); return;
+    }
+    if (S.tool === 'edittext') { e.preventDefault(); await editExistingText(pi, x, y, el); return; }
+    if (DRAG_TOOLS.includes(S.tool)) {
+      const o = newObj(S.tool, x, y); ann.push(o); S.sel = null;
+      st = { mode: 'create', o, x, y }; L.setPointerCapture(e.pointerId); e.preventDefault();
+    }
+  });
+  L.addEventListener('pointermove', e => {
+    if (!st) return;
+    const [x, y] = ptOf(e, el), o = st.o;
+    if (st.mode === 'move') { const dx = x - st.x, dy = y - st.y; if (Math.abs(dx) + Math.abs(dy) > 0.2) { st.moved = true; moveBy(o, dx, dy); st.x = x; st.y = y; } }
+    else if (st.mode === 'resize') {
+      const b = st.b0; let w = Math.max(4, b.w + (x - st.x)), h = Math.max(4, b.h + (y - st.y));
+      if (o.type === 'image') h = w * b.h / b.w;
+      setBBox(o, { x: b.x, y: b.y, w, h });
+    } else if (st.mode === 'create') {
+      if (o.type === 'draw') { const l = o.pts[o.pts.length - 1]; if (Math.hypot(l[0] - x, l[1] - y) > 1.2) o.pts.push([x, y]); }
+      else if (o.type === 'line' || o.type === 'arrow') { o.x2 = x; o.y2 = y; if (e.shiftKey) { const a = Math.round(Math.atan2(y - o.y1, x - o.x1) / (Math.PI / 4)) * Math.PI / 4, d = Math.hypot(x - o.x1, y - o.y1); o.x2 = o.x1 + d * Math.cos(a); o.y2 = o.y1 + d * Math.sin(a); } }
+      else { o.w = Math.abs(x - st.x); o.h = Math.abs(y - st.y); o.x = Math.min(x, st.x); o.y = Math.min(y, st.y); }
+    }
+    redraw(pi);
+  });
+  const end = () => {
+    if (!st) return; const o = st.o;
+    if (st.mode === 'create') {
+      const b = bbox(o), tiny = o.type !== 'draw' ? (b.w < 3 && b.h < 3) : o.pts.length < 2;
+      if (tiny) S.pages[pi].ann = S.pages[pi].ann.filter(x => x !== o);
+      else { if (o.type === 'draw' && o.pts.length < 2) o.pts.push([o.pts[0][0] + .1, o.pts[0][1]]); S.sel = { pi, id: o.id }; pushHist(); }
+    } else if (st.mode === 'resize' || st.moved) pushHist();
+    st = null; drawLayer(pi); updateUi();
+  };
+  L.addEventListener('pointerup', end); L.addEventListener('pointercancel', end);
+  L.addEventListener('dblclick', e => {
+    const id = +(e.target.closest('.txt')?.dataset.id || 0); if (!id) return;
+    S.sel = { pi, id }; S.editing = id; drawLayer(pi);
+  });
+}
+const pick = (o, ks) => Object.fromEntries(ks.map(k => [k, o[k]]));
+
+async function pageLines(pi) {
+  if (!S.lines[pi]) { const p = await S.doc.getPage(pi + 1); S.lines[pi] = await pdfPageLines(p, p.getViewport({ scale: 1 }), S.doc); }
+  return S.lines[pi];
+}
+/** 기존 PDF 글자를 클릭 → 흰 박스로 덮고 같은 위치에 편집 가능한 텍스트 생성 */
+async function editExistingText(pi, x, y, el) {
+  const ln = (await pageLines(pi)).find(l => x >= l.x - 3 && x <= l.x + l.w + 3 && y >= l.y - 2 && y <= l.y + l.h + 2);
+  if (!ln) { toast('이 위치에 편집할 수 있는 글자가 없습니다. (스캔 PDF는 [OCR] 변환 후 편집하거나 흰색 박스 + 텍스트를 사용하세요)'); return; }
+  let bg = 'FFFFFF', fg = '000000';
+  const c = el.canvas;
+  if (c.width > 10) {
+    const k = c.width / S.pages[pi].w;
+    const a = analyzeBox(c.getContext('2d', { willReadFrequently: true }), { x: ln.x * k, y: ln.y * k, w: ln.w * k, h: ln.h * k }, c.width, c.height);
+    bg = a.bg; fg = a.fg;
+  }
+  const m = matchFont(ln.fontName, ln.text, { kind: ln.cssKind });
+  const px = 1.5, ann = S.pages[pi].ann;
+  ann.push({ id: S.uid++, type: 'whiteout', x: ln.x - px, y: ln.y - px, w: ln.w + px * 2 + 1, h: ln.h + px * 2, color: '#' + bg });
+  const t = { id: S.uid++, type: 'text', x: ln.x, y: ln.base - ln.size * 0.95, text: ln.text, color: '#' + fg, size: +ln.size.toFixed(1), font: m.kind, bold: ln.bold, italic: ln.italic };
+  ann.push(t); S.sel = { pi, id: t.id }; S.editing = t.id; S.tool = 'select'; drawLayer(pi); updateUi();
+}
+
+/* ============ 내보내기 (pdf-lib) ============ */
+const hexRgb = h => { const n = parseInt(toHex(h).slice(1), 16); return rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255); };
+const STD = {
+  sans: ['Helvetica', 'HelveticaBold', 'HelveticaOblique', 'HelveticaBoldOblique'],
+  serif: ['TimesRoman', 'TimesRomanBold', 'TimesRomanItalic', 'TimesRomanBoldItalic'],
+  mono: ['Courier', 'CourierBold', 'CourierOblique', 'CourierBoldOblique'],
+};
+async function getFont(doc, cache, o) {
+  const std = STD[o.font] || STD.sans, key = `${o.font}|${o.bold}|${o.italic}`;
+  if (!cache[key]) cache[key] = await doc.embedFont(StandardFonts[std[o.bold && o.italic ? 3 : o.bold ? 1 : o.italic ? 2 : 0]]);
+  try { cache[key].encodeText(o.text); return cache[key]; } catch { /* 한글 등 → Nanum */ }
+  const nk = 'nanum' + (o.bold ? 'B' : 'R');
+  if (!cache[nk]) cache[nk] = await doc.embedFont(await nanumBytes(o.bold), { subset: true });
+  return cache[nk];
+}
+function wrapText(font, text, size, maxW) {
+  const out = [];
+  for (const para of text.split('\n')) {
+    if (!maxW) { out.push(para); continue; }
+    let cur = '';
+    for (const ch of para) {
+      if (cur && font.widthOfTextAtSize(cur + ch, size) > maxW) { out.push(cur); cur = ch; } else cur += ch;
+    }
+    out.push(cur);
+  }
+  return out;
+}
+function matrixFor(rot, w0, h0) {
+  switch (rot) { case 90: return [0, 1, -1, 0, w0, 0]; case 180: return [-1, 0, 0, -1, w0, h0]; case 270: return [0, -1, 1, 0, 0, h0]; default: return [1, 0, 0, 1, 0, 0]; }
+}
+export async function exportPdf() {
+  const doc = await PDFDocument.load(S.bytes, { ignoreEncryption: true });
+  doc.registerFontkit(fontkit);
+  const pages = doc.getPages(), fcache = {}, icache = {}, redactPages = [];
+  for (let pi = 0; pi < S.pages.length; pi++) {
+    const ann = S.pages[pi].ann; if (!ann.length) continue;
+    const page = pages[pi], rot = ((page.getRotation().angle % 360) + 360) % 360, { width: w0, height: h0 } = page.getSize();
+    const H = rot === 90 || rot === 270 ? w0 : h0;
+    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...matrixFor(rot, w0, h0)));
+    const Y = y => H - y; // 화면(top-left) → 위쪽이 +인 화면 좌표
+    for (const o of ann) {
+      switch (o.type) {
+        case 'rect': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, borderColor: hexRgb(o.stroke), borderWidth: o.sw, color: o.fill ? hexRgb(o.fill) : undefined }); break;
+        case 'ellipse': page.drawEllipse({ x: o.x + o.w / 2, y: Y(o.y + o.h / 2), xScale: o.w / 2, yScale: o.h / 2, borderColor: hexRgb(o.stroke), borderWidth: o.sw, color: o.fill ? hexRgb(o.fill) : undefined }); break;
+        case 'highlight': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, color: hexRgb(o.color), opacity: 0.4 }); break;
+        case 'whiteout': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, color: hexRgb(o.color) }); break;
+        case 'redact': page.drawRectangle({ x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h, color: rgb(0, 0, 0) }); if (!redactPages.includes(pi)) redactPages.push(pi); break;
+        case 'line': case 'arrow': {
+          const ln = (a, b, c, d) => page.drawLine({ start: { x: a, y: Y(b) }, end: { x: c, y: Y(d) }, thickness: o.sw, color: hexRgb(o.stroke), lineCap: LineCapStyle.Round });
+          ln(o.x1, o.y1, o.x2, o.y2);
+          if (o.type === 'arrow') { const h = arrowHead(o); ln(h[0][0], h[0][1], h[1][0], h[1][1]); ln(h[1][0], h[1][1], h[2][0], h[2][1]); }
+          break;
+        }
+        case 'draw': for (let i = 1; i < o.pts.length; i++) page.drawLine({ start: { x: o.pts[i - 1][0], y: Y(o.pts[i - 1][1]) }, end: { x: o.pts[i][0], y: Y(o.pts[i][1]) }, thickness: o.sw, color: hexRgb(o.stroke), lineCap: LineCapStyle.Round }); break;
+        case 'image': {
+          if (!icache[o.img]) { const u = S.images[o.img]; const b = Uint8Array.from(atob(u.split(',')[1]), c => c.charCodeAt(0)); icache[o.img] = u.startsWith('data:image/png') ? await doc.embedPng(b) : await doc.embedJpg(b); }
+          page.drawImage(icache[o.img], { x: o.x, y: Y(o.y + o.h), width: o.w, height: o.h }); break;
+        }
+        case 'text': {
+          const font = await getFont(doc, fcache, o), lines = wrapText(font, o.text, o.size, o.w);
+          lines.forEach((t, i) => { if (t) page.drawText(t, { x: o.x, y: Y(o.y + o.size * 0.95 + i * o.size * 1.2), size: o.size, font, color: hexRgb(o.color) }); });
+        }
+      }
+    }
+    page.pushOperators(popGraphicsState());
+  }
+  let out = await doc.save();
+  if (redactPages.length) out = await rasterizeRedacted(out, redactPages);
+  return out;
+}
+/** 교정(redact)된 페이지는 이미지로 변환해 아래 글자가 실제로 지워지도록 함 */
+async function rasterizeRedacted(bytes, idx) {
+  const pj = await openPdf(bytes), src = await PDFDocument.load(bytes), dst = await PDFDocument.create();
+  for (let i = 0; i < src.getPageCount(); i++) {
+    if (!idx.includes(i)) { const [p] = await dst.copyPages(src, [i]); dst.addPage(p); continue; }
+    const page = await pj.getPage(i + 1), c = document.createElement('canvas');
+    const vp = await renderPage(page, 3, c);
+    const img = await dst.embedJpg(Uint8Array.from(atob(c.toDataURL('image/jpeg', 0.92).split(',')[1]), ch => ch.charCodeAt(0)));
+    const w = vp.width / 3, h = vp.height / 3, np = dst.addPage([w, h]); np.drawImage(img, { x: 0, y: 0, width: w, height: h });
+  }
+  return dst.save();
+}
+
+/* ============ 페이지 작업 ============ */
+async function pageOp(fn, msg) {
+  if (!S.bytes) return;
+  try {
+    const bytes = await exportPdf(); const d = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const r = await fn(d); const out = await d.save();
+    await loadBytes(out); if (typeof r === 'number') S.cur = r;
+    if (msg) toast(msg);
+  } catch (e) { console.error(e); toast('작업 실패: ' + e.message); }
+}
+function parseRange(s, n) {
+  const set = new Set();
+  for (const part of s.split(',')) {
+    const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/); if (!m) continue;
+    const a = +m[1], b = +(m[2] || m[1]);
+    for (let i = Math.max(1, Math.min(a, b)); i <= Math.min(n, Math.max(a, b)); i++) set.add(i - 1);
+  }
+  return [...set].sort((a, b) => a - b);
+}
+
+/* ============ 초기화 / 이벤트 ============ */
+async function readImageFile(file) {
+  if (file.type === 'image/jpeg') return await new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(file); });
+  const bmp = await createImageBitmap(file); const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height; c.getContext('2d').drawImage(bmp, 0, 0);
+  return c.toDataURL('image/png');
+}
+function dims(url) { return new Promise(r => { const i = new Image(); i.onload = () => r([i.naturalWidth, i.naturalHeight]); i.src = url; }); }
+async function addImageObj(url, maxW = 260) {
+  const [iw, ih] = await dims(url); const key = 'i' + S.uid++; S.images[key] = url;
+  const w = Math.min(maxW, S.pages[S.cur].w * 0.6), h = w * ih / iw, p = S.pages[S.cur];
+  const o = { id: S.uid++, type: 'image', img: key, x: (p.w - w) / 2, y: (p.h - h) / 2, w, h };
+  p.ann.push(o); S.sel = { pi: S.cur, id: o.id }; S.tool = 'select'; drawLayer(S.cur); pushHist(); updateUi();
+}
+
+export function openPdfBytes(bytes, name) { S.name = name || 'document.pdf'; S.cur = 0; S.hi = -1; return loadBytes(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)); }
+export async function currentPdfFile() { if (!S.bytes) return null; const b = await exportPdf(); return new File([b], baseName(S.name) + '.pdf', { type: 'application/pdf' }); }
+
+export function initEditor({ onToPpt }) {
+  const app = $('#ed-app');
+  const openFile = async f => {
+    if (!f) return;
+    try { await openPdfBytes(new Uint8Array(await f.arrayBuffer()), f.name); toast(`${f.name} 열기 완료`); }
+    catch (e) { console.error(e); toast('PDF를 열 수 없습니다: ' + (e.message || e)); }
+  };
+  $('#ed-open').onchange = e => { openFile(e.target.files[0]); e.target.value = ''; };
+  $('#ed-empty-open').onclick = () => $('#ed-open').click();
+  const dz = $('#ed-drop');
+  ['dragover', 'dragenter'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('over'); }));
+  dz.addEventListener('drop', e => openFile([...e.dataTransfer.files].find(f => /pdf$/i.test(f.type) || /\.pdf$/i.test(f.name))));
+
+  $('#ed-save').onclick = async () => {
+    if (!S.bytes) return toast('먼저 PDF를 여세요');
+    try { toast('저장 중…', 8000); const b = await exportPdf(); download(new Blob([b], { type: 'application/pdf' }), baseName(S.name) + '_edited.pdf'); S.dirty = false; toast('저장 완료'); }
+    catch (e) { console.error(e); toast('저장 실패: ' + e.message); }
+  };
+  $('#ed-undo').onclick = () => restore(S.hi - 1);
+  $('#ed-redo').onclick = () => restore(S.hi + 1);
+  const setZoom = z => { S.zoom = Math.max(0.3, Math.min(4, z)); if (S.bytes) buildPages(); updateUi(); };
+  $('#ed-zin').onclick = () => setZoom(S.zoom * 1.15);
+  $('#ed-zout').onclick = () => setZoom(S.zoom / 1.15);
+  const fit = () => { if (!S.bytes) return; const mw = Math.max(...S.pages.map(p => p.w)); setZoom(($('#ed-scroll').clientWidth - 28) / mw); };
+  $('#ed-fit').onclick = fit;
+
+  $$('[data-tool]').forEach(b => b.onclick = async () => {
+    const t = b.dataset.tool;
+    if (!S.bytes) return toast('먼저 PDF를 여세요');
+    if (t === 'image') { $('#ed-img').click(); return; }
+    if (t === 'sign') { openSign(); return; }
+    S.tool = t; if (t !== 'select') S.sel = null; S.pages.forEach((_, i) => drawLayer(i)); updateUi();
+  });
+  $('#ed-img').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) await addImageObj(await readImageFile(f)); };
+
+  // 속성
+  $('#p-color').oninput = e => { S.style.color = e.target.value; const o = selObj(); if (o) { if (o.type === 'text') o.color = e.target.value; else if ('stroke' in o) o.stroke = e.target.value; else if (o.type === 'highlight') o.color = e.target.value; drawLayer(S.sel.pi); } };
+  $('#p-color').onchange = () => selObj() && pushHist();
+  $('#p-size').onchange = e => { const v = +e.target.value || 12; const o = selObj(); if (o?.type === 'text') { o.size = v; S.style.size = v; drawLayer(S.sel.pi); pushHist(); } else { S.style.sw = v; if (o?.sw) { o.sw = v; drawLayer(S.sel.pi); pushHist(); } else S.style.size = v; } };
+  $('#p-font').onchange = e => { S.style.font = e.target.value; const o = selObj(); if (o?.type === 'text') { o.font = e.target.value; drawLayer(S.sel.pi); pushHist(); } };
+  for (const k of ['bold', 'italic']) $('#p-' + k).onclick = e => { S.style[k] = !S.style[k]; e.currentTarget.classList.toggle('on', S.style[k]); const o = selObj(); if (o?.type === 'text') { o[k] = S.style[k]; drawLayer(S.sel.pi); pushHist(); } };
+  $('#p-fill').onclick = e => { const o = selObj(); if (o && (o.type === 'rect' || o.type === 'ellipse')) { o.fill = o.fill ? null : S.style.color; drawLayer(S.sel.pi); pushHist(); } else toast('도형을 선택한 뒤 눌러 채우기를 켜고 끌 수 있습니다'); };
+  const del = () => { const o = selObj(); if (!o) return; const a = S.pages[S.sel.pi]; a.ann = a.ann.filter(x => x !== o); const pi = S.sel.pi; S.sel = null; drawLayer(pi); pushHist(); };
+  $('#ed-del').onclick = del;
+
+  // 페이지 도구
+  $('#pg-rotl').onclick = () => pageOp(d => { const p = d.getPage(S.cur); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 270) % 360 }); return S.cur; });
+  $('#pg-rotr').onclick = () => pageOp(d => { const p = d.getPage(S.cur); p.setRotation({ type: 'degrees', angle: (p.getRotation().angle + 90) % 360 }); return S.cur; });
+  $('#pg-del').onclick = () => { if (S.pages.length < 2) return toast('마지막 페이지는 삭제할 수 없습니다'); pageOp(d => { d.removePage(S.cur); return Math.max(0, S.cur - 1); }, '페이지 삭제'); };
+  $('#pg-up').onclick = () => S.cur > 0 && pageOp(async d => { const p = d.getPage(S.cur); d.removePage(S.cur); d.insertPage(S.cur - 1, p); return S.cur - 1; });
+  $('#pg-down').onclick = () => S.cur < S.pages.length - 1 && pageOp(async d => { const p = d.getPage(S.cur); d.removePage(S.cur); d.insertPage(S.cur + 1, p); return S.cur + 1; });
+  $('#pg-dup').onclick = () => pageOp(async d => { const [p] = await d.copyPages(d, [S.cur]); d.insertPage(S.cur + 1, p); return S.cur + 1; }, '페이지 복제');
+  $('#pg-blank').onclick = () => pageOp(d => { const r = d.getPage(S.cur).getSize(); d.insertPage(S.cur + 1, [r.width, r.height]); return S.cur + 1; }, '빈 페이지 추가');
+  $('#pg-merge').onchange = async e => {
+    const files = [...e.target.files]; e.target.value = '';
+    await pageOp(async d => { for (const f of files) { const s = await PDFDocument.load(await f.arrayBuffer(), { ignoreEncryption: true }); const ps = await d.copyPages(s, s.getPageIndices()); ps.forEach(p => d.addPage(p)); } }, `${files.length}개 PDF 병합`);
+  };
+  $('#pg-extract').onclick = async () => {
+    if (!S.bytes) return;
+    const r = prompt(`추출할 페이지 (예: 1-3,5)  전체 ${S.pages.length}쪽`, `${S.cur + 1}`); if (!r) return;
+    const idx = parseRange(r, S.pages.length); if (!idx.length) return toast('올바른 범위가 아닙니다');
+    const d = await PDFDocument.load(await exportPdf(), { ignoreEncryption: true }), n = await PDFDocument.create();
+    (await n.copyPages(d, idx)).forEach(p => n.addPage(p));
+    download(new Blob([await n.save()], { type: 'application/pdf' }), `${baseName(S.name)}_p${r.replace(/\s/g, '')}.pdf`);
+  };
+  $('#pg-split').onclick = async () => {
+    if (!S.bytes) return;
+    const d = await PDFDocument.load(await exportPdf(), { ignoreEncryption: true });
+    for (let i = 0; i < d.getPageCount(); i++) { const n = await PDFDocument.create(); const [p] = await n.copyPages(d, [i]); n.addPage(p); download(new Blob([await n.save()], { type: 'application/pdf' }), `${baseName(S.name)}_${i + 1}.pdf`); await new Promise(r => setTimeout(r, 250)); }
+  };
+  $('#ed-toppt').onclick = async () => { const f = await currentPdfFile(); if (!f) return toast('먼저 PDF를 여세요'); onToPpt(f); };
+  $('#ed-side').onclick = () => app.classList.toggle('side-open');
+
+  // 찾기
+  $('#ed-find').oninput = async e => {
+    const q = e.target.value.trim().toLowerCase(); S.finds = [];
+    if (q && S.bytes) {
+      for (let pi = 0; pi < S.pages.length; pi++) for (const l of await pageLines(pi)) {
+        let i = l.text.toLowerCase().indexOf(q);
+        while (i >= 0) { S.finds.push({ pi, x: l.x + l.w * i / l.text.length, y: l.y, w: l.w * q.length / l.text.length, h: l.h }); i = l.text.toLowerCase().indexOf(q, i + 1); }
+      }
+      if (S.finds[0]) S.els[S.finds[0].pi].w.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      toast(`${S.finds.length}건 찾음`);
+    }
+    S.pages.forEach((_, i) => drawLayer(i));
+  };
+
+  // 서명
+  const dlg = $('#sign-dlg'), sc = $('#sign-canvas'), sctx = sc.getContext('2d');
+  function openSign() { sctx.clearRect(0, 0, sc.width, sc.height); dlg.showModal(); }
+  let sd = false;
+  sc.onpointerdown = e => { sd = true; sc.setPointerCapture(e.pointerId); const [x, y] = sp(e); sctx.beginPath(); sctx.moveTo(x, y); };
+  sc.onpointermove = e => { if (!sd) return; const [x, y] = sp(e); sctx.lineWidth = 4; sctx.lineCap = 'round'; sctx.lineJoin = 'round'; sctx.strokeStyle = $('#sign-color').value; sctx.lineTo(x, y); sctx.stroke(); };
+  sc.onpointerup = () => (sd = false);
+  const sp = e => { const r = sc.getBoundingClientRect(); return [(e.clientX - r.left) * sc.width / r.width, (e.clientY - r.top) * sc.height / r.height]; };
+  $('#sign-clear').onclick = () => sctx.clearRect(0, 0, sc.width, sc.height);
+  $('#sign-cancel').onclick = () => dlg.close();
+  $('#sign-ok').onclick = async () => {
+    const d = sctx.getImageData(0, 0, sc.width, sc.height).data; let x0 = 1e9, y0 = 1e9, x1 = 0, y1 = 0;
+    for (let y = 0; y < sc.height; y++) for (let x = 0; x < sc.width; x++) if (d[(y * sc.width + x) * 4 + 3] > 8) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+    dlg.close(); if (x1 <= x0) return;
+    const c = document.createElement('canvas'); c.width = x1 - x0 + 8; c.height = y1 - y0 + 8; c.getContext('2d').drawImage(sc, x0 - 4, y0 - 4, c.width, c.height, 0, 0, c.width, c.height);
+    await addImageObj(c.toDataURL('image/png'), 160);
+  };
+
+  // 키보드
+  addEventListener('keydown', e => {
+    if ($('#view-editor').hidden || S.editing || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); restore(e.shiftKey ? S.hi + 1 : S.hi - 1); }
+    else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); restore(S.hi + 1); }
+    else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); $('#ed-save').click(); }
+    else if (e.key === 'Delete' || e.key === 'Backspace') { if (S.sel) { e.preventDefault(); del(); } }
+    else if (e.key === 'Escape') { S.tool = 'select'; S.sel = null; S.pages.forEach((_, i) => drawLayer(i)); updateUi(); }
+    else if (S.sel && e.key.startsWith('Arrow')) { e.preventDefault(); const o = selObj(), d = e.shiftKey ? 10 : 1; moveBy(o, e.key === 'ArrowLeft' ? -d : e.key === 'ArrowRight' ? d : 0, e.key === 'ArrowUp' ? -d : e.key === 'ArrowDown' ? d : 0); drawLayer(S.sel.pi); }
+  });
+  // 스크롤 위치로 현재 페이지 추적
+  $('#ed-scroll').addEventListener('scroll', () => {
+    const r = $('#ed-scroll').getBoundingClientRect(); let best = S.cur, bd = 1e9;
+    S.els.forEach((e, i) => { const b = e.w.getBoundingClientRect(); const d = Math.abs(b.top - r.top - 20); if (d < bd) { bd = d; best = i; } });
+    if (best !== S.cur) { S.cur = best; updateUi(); }
+  }, { passive: true });
+  addEventListener('beforeunload', e => { if (S.dirty && S.hist.length > 1) e.preventDefault(); });
+  updateUi();
+}

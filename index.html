@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2b4acb">
+<title>Doc2PPT · 이미지/PDF → PPT 변환 &amp; PDF 편집기</title>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><b>Doc2PPT</b><small>브라우저에서 100% 처리 · 파일이 서버로 전송되지 않습니다</small></div>
+  <nav class="tabs">
+    <button data-view="convert" class="on">📊 PPT 변환</button>
+    <button data-view="editor">✏️ PDF 편집</button>
+  </nav>
+</header>
+
+<main>
+<!-- ================= PPT 변환 ================= -->
+<section id="view-convert">
+  <div class="card">
+    <label class="drop" id="cv-drop">
+      <input id="cv-files" type="file" accept="image/*,application/pdf,.pdf" multiple hidden>
+      <div class="big">📄 이미지 · PDF를 끌어다 놓거나 눌러서 선택</div>
+      <div class="sub">JPG · PNG · WEBP · PDF — 여러 개 선택하면 슬라이드가 순서대로 이어집니다</div>
+    </label>
+    <div class="row">
+      <label class="btn" for="cv-cam">📷 사진 촬영</label>
+      <input id="cv-cam" type="file" accept="image/*" capture="environment" hidden>
+      <button class="btn ghost" id="cv-clear">목록 비우기</button>
+    </div>
+    <ul id="cv-list" class="files"></ul>
+  </div>
+
+  <div class="card opts">
+    <label>OCR 언어
+      <select id="cv-lang">
+        <option value="kor+eng">한국어 + 영어</option>
+        <option value="eng">영어</option>
+        <option value="jpn+eng">일본어 + 영어</option>
+        <option value="chi_sim+eng">중국어 간체 + 영어</option>
+        <option value="chi_tra+eng">중국어 번체 + 영어</option>
+        <option value="kor+eng+jpn">한국어 + 영어 + 일본어</option>
+        <option value="deu+eng">독일어 + 영어</option>
+        <option value="fra+eng">프랑스어 + 영어</option>
+        <option value="spa+eng">스페인어 + 영어</option>
+      </select>
+    </label>
+    <label>PDF 처리 방식
+      <select id="cv-mode">
+        <option value="auto">자동 (텍스트 있으면 원본 글꼴 사용, 스캔본이면 OCR)</option>
+        <option value="ocr">항상 OCR (글꼴이 깨진 PDF용)</option>
+      </select>
+    </label>
+    <label class="chk"><input type="checkbox" id="cv-erase" checked> 배경 이미지에서 글자 지우기 (끄면 글자가 이중으로 보일 수 있음)</label>
+    <button class="btn primary" id="cv-go" disabled>PPT로 변환</button>
+  </div>
+
+  <div class="card" id="cv-prog" hidden>
+    <div id="cv-msg">준비 중…</div>
+    <div class="bar"><i id="cv-bar"></i></div>
+  </div>
+
+  <div class="card" id="cv-result" hidden>
+    <h3>변환 완료 🎉</h3>
+    <p id="cv-stats"></p>
+    <div class="row"><button class="btn primary" id="cv-dl">⬇ PPTX 다운로드</button></div>
+    <details><summary>글꼴 매칭 결과</summary><table id="cv-fonts"></table></details>
+    <div id="cv-prev" class="prev"></div>
+    <p class="note">텍스트는 줄 단위 텍스트 상자로 만들어지고 배경(그림·도형·표선)은 한 장의 이미지로 들어갑니다. 슬라이드 글꼴은 PowerPoint가 설치된 PC의 글꼴 기준으로 지정됩니다.</p>
+  </div>
+</section>
+
+<!-- ================= PDF 편집기 ================= -->
+<section id="view-editor" hidden>
+  <div id="ed-app">
+    <div class="ed-bar">
+      <div class="grp">
+        <button class="btn" id="ed-open-btn">📂 열기</button>
+        <input id="ed-open" type="file" accept="application/pdf,.pdf" hidden>
+        <button class="btn primary" id="ed-save">💾 저장</button>
+        <button class="btn" id="ed-undo" title="실행 취소 (Ctrl+Z)">↶</button>
+        <button class="btn" id="ed-redo" title="다시 실행 (Ctrl+Y)">↷</button>
+        <button class="btn" id="ed-toppt">📊 PPT로 변환</button>
+      </div>
+      <div class="grp tools">
+        <button class="btn on" data-tool="select" title="선택/이동">🖱 선택</button>
+        <button class="btn" data-tool="edittext" title="기존 글자 클릭해서 수정">✎ 글자수정</button>
+        <button class="btn" data-tool="text" title="텍스트 추가">T 텍스트</button>
+        <button class="btn" data-tool="highlight">🖍 형광펜</button>
+        <button class="btn" data-tool="draw">✍ 펜</button>
+        <button class="btn" data-tool="rect">▭</button>
+        <button class="btn" data-tool="ellipse">◯</button>
+        <button class="btn" data-tool="line">／</button>
+        <button class="btn" data-tool="arrow">➜</button>
+        <button class="btn" data-tool="whiteout" title="흰색 박스로 가리기">⬜ 지우개</button>
+        <button class="btn" data-tool="redact" title="내용을 영구 삭제(검정)">⬛ 교정</button>
+        <button class="btn" data-tool="image">🖼 이미지</button>
+        <input id="ed-img" type="file" accept="image/*" hidden>
+        <button class="btn" data-tool="sign">✒ 서명</button>
+      </div>
+      <div class="grp props">
+        <input type="color" id="p-color" value="#e11d48" title="색상">
+        <input type="number" id="p-size" value="18" min="1" max="200" title="글자 크기 / 선 굵기">
+        <select id="p-font" title="글꼴"><option value="sans">고딕(Sans)</option><option value="serif">명조(Serif)</option><option value="mono">고정폭</option></select>
+        <button class="btn sm" id="p-bold" title="굵게"><b>B</b></button>
+        <button class="btn sm" id="p-italic" title="기울임"><i>I</i></button>
+        <button class="btn sm" id="p-fill" title="도형 채우기">▣</button>
+        <button class="btn sm" id="ed-del" title="삭제 (Del)">🗑</button>
+      </div>
+      <div class="grp">
+        <input id="ed-find" type="search" placeholder="🔍 찾기">
+        <button class="btn sm" id="ed-zout">−</button><span id="ed-zoomv">110%</span><button class="btn sm" id="ed-zin">＋</button>
+        <button class="btn sm" id="ed-fit" title="폭 맞춤">↔</button>
+        <span id="ed-pageinfo"></span>
+        <button class="btn sm side-btn" id="ed-side">☰ 페이지</button>
+      </div>
+    </div>
+    <div class="ed-main">
+      <aside class="side">
+        <div class="pgtools">
+          <button class="btn sm" id="pg-rotl" title="왼쪽 회전">⟲</button>
+          <button class="btn sm" id="pg-rotr" title="오른쪽 회전">⟳</button>
+          <button class="btn sm" id="pg-up" title="위로">▲</button>
+          <button class="btn sm" id="pg-down" title="아래로">▼</button>
+          <button class="btn sm" id="pg-dup" title="복제">⧉</button>
+          <button class="btn sm" id="pg-blank" title="빈 페이지 추가">＋□</button>
+          <button class="btn sm" id="pg-del" title="삭제">🗑</button>
+          <label class="btn sm" title="PDF 합치기">⊕PDF<input id="pg-merge" type="file" accept="application/pdf" multiple hidden></label>
+          <button class="btn sm" id="pg-extract" title="페이지 추출">추출</button>
+          <button class="btn sm" id="pg-split" title="페이지별 분할">분할</button>
+        </div>
+        <div id="thumbs"></div>
+      </aside>
+      <div id="ed-scroll">
+        <div id="ed-drop">
+          <div id="ed-empty" class="empty">
+            <div class="big">PDF 파일을 끌어다 놓거나 아래 버튼으로 여세요</div>
+            <button class="btn primary" id="ed-empty-open">📂 PDF 열기</button>
+            <ul class="feat"><li>기존 글자 클릭 수정 · 텍스트/도형/형광펜/펜 · 이미지·서명 삽입</li><li>페이지 회전·순서변경·삭제·복제·추출·분할·병합</li><li>교정(영구 삭제)·찾기·확대/축소 · 한글 지원</li></ul>
+          </div>
+          <div id="ed-pages"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<dialog id="sign-dlg">
+  <h3>서명 그리기</h3>
+  <canvas id="sign-canvas" width="720" height="260"></canvas>
+  <div class="row"><input type="color" id="sign-color" value="#1a237e"><button class="btn" id="sign-clear">지우기</button><span class="sp"></span><button class="btn" id="sign-cancel">취소</button><button class="btn primary" id="sign-ok">삽입</button></div>
+</dialog>
+<div id="toast"></div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
