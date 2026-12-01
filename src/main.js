@@ -62,6 +62,7 @@ $('#cv-go').onclick = async () => {
     const tb = $('#cv-fonts'); tb.replaceChildren();
     result.fonts.sort((a, b) => b.v - a.v).forEach(f => { const tr = tb.insertRow(); tr.insertCell().textContent = f.k; tr.insertCell().textContent = f.v + '줄'; });
     $('#cv-prog').hidden = true; $('#cv-result').hidden = false;
+    { const f = new File([result.blob], pptName(), { type: result.blob.type }); $('#cv-share').hidden = !(navigator.canShare && navigator.canShare({ files: [f] })); }
     if (!result.lines) toast('인식된 글자가 없습니다. OCR 언어를 확인하세요.');
   } catch (err) {
     if (err?.name === 'AbortError' || ctl.signal.aborted) { $('#cv-prog').hidden = true; toast('변환을 중단했습니다. 설정을 바꿔 다시 시도하세요.', 4000); }
@@ -70,6 +71,8 @@ $('#cv-go').onclick = async () => {
   stopCtl = null;
   btn.disabled = !files.length;
 };
+const pptName = () => (files.length === 1 ? baseName(files[0].name) : 'converted') + '.pptx';
+$('#cv-share').onclick = async () => { try { await navigator.share({ files: [new File([result.blob], pptName(), { type: result.blob.type })], title: pptName() }); } catch (e) { if (e.name !== 'AbortError') toast('공유할 수 없습니다. 다운로드 후 파일 앱에서 PowerPoint로 열어 주세요.', 5000); } };
 $('#cv-dl').onclick = () => { if (result) download(result.blob, (files.length === 1 ? baseName(files[0].name) : 'converted') + '.pptx'); };
 
 /* ---------- PDF 편집기 ---------- */

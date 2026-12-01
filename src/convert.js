@@ -219,7 +219,9 @@ async function buildPptx(pages) {
       });
     }
   }
-  return pptx.write({ outputType: 'blob' });
+  // 모바일에서 zip(폴더)으로 열리지 않도록 PowerPoint MIME 형식을 명시한 Blob으로 만든다
+  const buf = await pptx.write({ outputType: 'arraybuffer' });
+  return new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
 }
 
 function parseRange(s, n) {

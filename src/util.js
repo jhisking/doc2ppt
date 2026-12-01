@@ -1,6 +1,9 @@
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const MIME = { pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', pdf: 'application/pdf' };
 export function download(blob, name) {
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  if (MIME[ext] && blob.type !== MIME[ext]) blob = new Blob([blob], { type: MIME[ext] });   // 확장자에 맞는 MIME 지정(모바일 앱 연결)
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
