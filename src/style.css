@@ -84,3 +84,6 @@ dialog::backdrop { background: #0008; }
   #ed-drop { padding: 8px; }
   .pg .pn { display: none; }
 }
+.cmp { display: flex; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; width: 100%; }
+.cmp figure { margin: 0; flex: 1 1 280px; min-width: 0; } .cmp canvas { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; }
+.cmp figcaption { font-size: 12px; color: var(--mut); margin-top: 2px; }
